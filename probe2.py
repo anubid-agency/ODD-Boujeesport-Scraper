@@ -1,20 +1,21 @@
 #!/usr/bin/env python3
 """
-Probe round 2 (standalone, Scrapling based).
+Probe round 3 (standalone, Scrapling based).
 
 Part "sba"       SureBetAfrica: region pages (kenya, nigeria, ghana), league pages,
-                 and a few fixture pages. Checks: how many fixtures, date range and
-                 staleness, which bookmakers appear, how the bookmaker rows look in
-                 the HTML (short snippets), whether data is embedded as JSON, and
-                 which kickoff time formats are used.
-Part "oddspedia" Opens Oddspedia once in the stealth browser, captures the FULL
-                 getMaxOddsWithPagination URL, replays it with geoCode and
-                 bookmakerGeoCode set to US / UG / KE / NG / GB, and compares which
-                 bookmakers come back. Also tests whether browser cookies let plain
-                 fast HTTP calls work afterwards.
+                 and fixture pages across kenya, nigeria, and ghana. Prints full
+                 ld+json blocks in report.md, strips script/style/head before
+                 saving bookmaker table and league fixture card snippets, and
+                 inspects market tab hooks (Over/Under, GG/NG, Double Chance).
+Part "oddspedia" Opens Oddspedia once on /odds in StealthySession, captures
+                 getMaxOddsWithPagination, replays inside the page for UG, KE, NG
+                 over now..now+48h (perPage=150, popularLeaguesOnly=0 and 1,
+                 pages 1..5 until <perPage), extracts match objects (avoiding
+                 affiliate "link" fields), and tests plain Fetcher cookie reuse
+                 immediately and after a 5-minute wait.
 
 Output under out/probe2/:
-  report.md    compact summary (paste this into the chat)
+  report.md    compact summary (< ~20 KB, paste into chat)
   report.json  full results
   sba/, oddspedia/   saved pages and responses
 
@@ -32,7 +33,7 @@ import sys
 import time
 import traceback
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
@@ -41,20 +42,28 @@ PARTS = {p.strip().lower() for p in os.environ.get("PROBE2_PARTS", "all").split(
 
 SBA_BASE = "https://www.surebetafrica.com"
 SBA_REGIONS = ["kenya", "nigeria", "ghana"]
-SBA_DETAIL_REGIONS = ["kenya", "nigeria"]
-SBA_LEAGUES = [("kenya", "premier-league"), ("nigeria", "premier-league"), ("kenya", "la-liga")]
+SBA_DETAIL_REGIONS = ["kenya", "nigeria", "ghana"]
+SBA_LEAGUES = [("kenya", "premier-league"), ("nigeria", "premier-league"), ("kenya", "la-liga"), ("ghana", "premier-league")]
 FIXTURES_PER_REGION = 3
 POLITE_SLEEP_S = 1.0
 
-ODDSPEDIA_URLS = ["https://oddspedia.com/football", "https://oddspedia.com/odds"]
-GEOS = ["US", "UG", "KE", "NG", "GB"]
+ODDSPEDIA_ODDS_URL = "https://oddspedia.com/odds"
+GEOS = ["UG", "KE", "NG"]
+POPULAR_FLAGS = [0, 1]
+MAX_PAGES_PER_COMBO = 5
+PER_PAGE = 150
+COOKIE_WAIT_S = 300
 ODDS_ENDPOINT = "getMaxOddsWithPagination"
+
+TARGET_BOOKS_CHECK = [
+    "Betika", "22Bet", "1xBet", "BetPawa", "SportyBet",
+    "MSport", "BetWay", "SportPesa", "Melbet", "Mozzart", "Odibets",
+]
 
 HTTP_TIMEOUT_S = 30
 BROWSER_TIMEOUT_MS = 90_000
 MAX_SAVE_BYTES = 3_000_000
 
-# name -> regex searched in raw HTML / JSON (logo alt text, file names, text)
 BOOKS = {
     "BetPawa": r"bet\s?-?pawa", "22Bet": r"\b22\s?-?bet\b", "1xBet": r"\b1\s?-?x\s?-?bet\b",
     "Betika": r"\bbetika\b", "ForteBet": r"forte\s?-?bet", "ChampionBet": r"champion\s?-?bet",
@@ -63,16 +72,18 @@ BOOKS = {
     "BongoBongo": r"bongo\s?-?bongo", "BetVita": r"bet\s?-?vita", "Forzza": r"\bforzza\b",
     "PremierBet": r"premier\s?-?bet", "SportyBet": r"sporty\s?-?bet", "Melbet": r"\bmel\s?-?bet\b",
     "MSport": r"\bmsport\b", "BetWay": r"\bbet\s?-?way\b", "SportPesa": r"sport\s?-?pesa",
-    # not on the allowlist, detected so we know what else appears
     "Mozzart": r"mozzart", "Odibets": r"odi\s?-?bets?\b", "BetKing": r"bet\s?-?king",
     "Bet9ja": r"bet\s?-?9ja", "Stake": r"\bstake\b", "FanDuel": r"fan\s?-?duel",
 }
-ALLOWLIST = {"BetPawa", "22Bet", "1xBet", "Betika", "ForteBet", "ChampionBet", "AbaBet", "BangBet",
-             "GSB", "Kagwirawo", "SaharaGames", "BongoBongo", "BetVita", "Forzza", "PremierBet",
-             "SportyBet", "Melbet", "MSport", "BetWay", "SportPesa"}
+ALLOWLIST = {
+    "BetPawa", "22Bet", "1xBet", "Betika", "ForteBet", "ChampionBet", "AbaBet", "BangBet",
+    "GSB", "Kagwirawo", "SaharaGames", "BongoBongo", "BetVita", "Forzza", "PremierBet",
+    "SportyBet", "Melbet", "MSport", "BetWay", "SportPesa",
+}
 
 FIX_RE = re.compile(
-    r'href=["\'](/(?:kenya|nigeria|ghana)/leagues/([a-z0-9-]+)/(\d{4}-\d{2}-\d{2})/([a-z0-9-]+))["\']', re.I)
+    r'href=["\'](/(?:kenya|nigeria|ghana)/leagues/([a-z0-9-]+)/(\d{4}-\d{2}-\d{2})/([a-z0-9-]+))["\']', re.I
+)
 ODDS_NUM_RE = re.compile(r"(?<![\d.])\d{1,3}\.\d{2}(?![\d.])")
 
 
@@ -96,10 +107,16 @@ def page_html(page):
     return to_text(getattr(page, "body", b""))
 
 
+def strip_head_script_style(markup):
+    cleaned = re.sub(r"(?is)<head\b[^>]*>.*?</head>", " ", markup)
+    cleaned = re.sub(r"(?is)<(script|style|noscript)\b[^>]*>.*?</\1>", " ", cleaned)
+    return cleaned
+
+
 def strip_tags(markup):
-    markup = re.sub(r"(?is)<(script|style|noscript).*?</\1>", " ", markup)
-    markup = re.sub(r"(?s)<[^>]+>", " ", markup)
-    return re.sub(r"\s+", " ", html_lib.unescape(markup)).strip()
+    cleaned = strip_head_script_style(markup)
+    cleaned = re.sub(r"(?s)<[^>]+>", " ", cleaned)
+    return re.sub(r"\s+", " ", html_lib.unescape(cleaned)).strip()
 
 
 def save_text(path, text):
@@ -113,6 +130,15 @@ def books_in(text):
 
 def collapse(text, limit):
     return re.sub(r"\s+", " ", text).strip()[:limit]
+
+
+def scrub_links(obj):
+    """Recursively remove any affiliate 'link' fields from parsed structures."""
+    if isinstance(obj, dict):
+        return {k: scrub_links(v) for k, v in obj.items() if str(k).lower() != "link"}
+    if isinstance(obj, list):
+        return [scrub_links(x) for x in obj]
+    return obj
 
 
 # ---------------------------------------------------------------- fetching
@@ -162,8 +188,27 @@ def date_info(fixtures, today):
         return {"min": None, "max": None, "past": 0, "future": 0, "stale": None}
     t = today.isoformat()
     past = sum(1 for f in fixtures if f["date"] < t)
-    return {"min": dates[0], "max": dates[-1], "past": past, "future": len(fixtures) - past,
-            "stale": dates[-1] < t}
+    return {
+        "min": dates[0], "max": dates[-1], "past": past, "future": len(fixtures) - past,
+        "stale": dates[-1] < t,
+    }
+
+
+def extract_ld_json_blocks(markup):
+    blocks = []
+    for m in re.finditer(r'<script([^>]*type=["\']application/ld\+json["\'][^>]*)>(.*?)</script>', markup, re.S | re.I):
+        raw = m.group(2).strip()
+        parsed = None
+        try:
+            parsed = json.loads(raw)
+        except Exception:
+            parsed = None
+        blocks.append({
+            "bytes": len(raw),
+            "raw": raw,
+            "parsed": parsed,
+        })
+    return blocks
 
 
 def embedded_json(markup):
@@ -186,65 +231,145 @@ def embedded_json(markup):
     return found
 
 
-def fixture_snippet(markup):
+def extract_table_snippet(markup, max_len=1600):
+    clean = strip_head_script_style(markup)
+    # Try to find a table or container holding multiple bookmaker rows and decimal odds
+    for tag in ("table", "tbody", "section", "div"):
+        for m in re.finditer(rf"(?is)<{tag}\b[^>]*>.*?</{tag}>", clean):
+            chunk = m.group(0)
+            if len(chunk) < 250 or len(chunk) > 25000:
+                continue
+            odds_hits = len(ODDS_NUM_RE.findall(chunk))
+            book_hits = len(books_in(chunk))
+            if odds_hits >= 6 and book_hits >= 2:
+                return collapse(chunk, max_len)
     positions = []
     for pat in BOOKS.values():
-        m = re.search(pat, markup, re.I)
+        m = re.search(pat, clean, re.I)
         if m:
             positions.append(m.start())
     if not positions:
         return ""
     pos = min(positions)
-    return collapse(markup[max(0, pos - 700): pos + 700], 1400)
+    return collapse(clean[max(0, pos - 300): pos + 1300], max_len)
+
+
+def extract_league_card_snippet(markup, max_len=1500):
+    clean = strip_head_script_style(markup)
+    m = FIX_RE.search(clean)
+    if m:
+        start = max(0, m.start() - 250)
+        end = min(len(clean), m.end() + 1250)
+        return collapse(clean[start:end], max_len)
+    return extract_table_snippet(clean, max_len)
+
+
+def analyze_market_hooks(markup):
+    clean = strip_head_script_style(markup)
+    targets = {
+        "1X2": r"1\s*x\s*2|full\s*time",
+        "Over/Under": r"over\s*/\s*under|o/u|\bover\b.*\bunder\b",
+        "GG/NG": r"gg\s*/\s*ng|both\s*teams\s*to\s*score|btts",
+        "Double Chance": r"double\s*chance|\bdc\b",
+    }
+    hooks = {}
+    for label, pat in targets.items():
+        found_attrs = []
+        for match in re.finditer(pat, clean, re.I):
+            win_start = max(0, match.start() - 220)
+            win_end = min(len(clean), match.end() + 220)
+            window = clean[win_start:win_end]
+            tags = re.findall(r"<([a-z0-9-]+)([^>]*)>", window, re.I)
+            for tag_name, attrs in tags[-6:]:
+                attr_pairs = []
+                for ak in ("id", "class", "role", "aria-selected", "data-tab", "data-market", "data-target", "data-bookmaker", "data-odds"):
+                    am = re.search(rf'\b{ak}=["\']([^"\']+)["\']', attrs, re.I)
+                    if am:
+                        attr_pairs.append(f"{ak}={am.group(1)}")
+                if attr_pairs:
+                    sig = f"<{tag_name} {' '.join(attr_pairs)}>"
+                    if sig not in found_attrs:
+                        found_attrs.append(sig)
+        hooks[label] = {
+            "matched_in_html": bool(re.search(pat, clean, re.I)),
+            "sample_hooks": found_attrs[:5],
+        }
+    return hooks
 
 
 def analyze_list_page(url, label, today):
-    r = fetch(url)
-    markup = r["html"]
-    fx = extract_fixtures(markup)
-    text = strip_tags(markup)
     info = {
-        "label": label, "url": url, "via": r["via"], "status": r["status"], "seconds": r.get("seconds"),
-        "error": r["error"], "fixtures": fx, "fixture_count": len(fx), "dates": date_info(fx, today),
-        "books": books_in(markup),
-        "today_times": re.findall(r"Today\s+\d{1,2}:\d{2}", text)[:12],
-        "datetime_attrs": re.findall(r'datetime=["\']([^"\']+)["\']', markup)[:6],
-        "odds_numbers": len(ODDS_NUM_RE.findall(text)),
+        "label": label, "url": url, "via": None, "status": None, "seconds": None,
+        "error": None, "fixtures": [], "fixture_count": 0,
+        "dates": {"min": None, "max": None, "past": 0, "future": 0, "stale": None},
+        "books": [], "today_times": [], "datetime_attrs": [], "odds_numbers": 0,
+        "card_snippet": "",
     }
-    save_text(OUT / "sba" / f"{label}.html", markup)
+    try:
+        r = fetch(url)
+        markup = r["html"]
+        fx = extract_fixtures(markup)
+        text = strip_tags(markup)
+        info.update({
+            "via": r["via"], "status": r["status"], "seconds": r.get("seconds"),
+            "error": r["error"], "fixtures": fx, "fixture_count": len(fx),
+            "dates": date_info(fx, today), "books": books_in(markup),
+            "today_times": re.findall(r"Today\s+\d{1,2}:\d{2}", text)[:12],
+            "datetime_attrs": re.findall(r'datetime=["\']([^"\']+)["\']', markup)[:6],
+            "odds_numbers": len(ODDS_NUM_RE.findall(text)),
+            "card_snippet": extract_league_card_snippet(markup),
+        })
+        save_text(OUT / "sba" / f"{label}.html", markup)
+    except Exception as exc:
+        info["error"] = f"{type(exc).__name__}: {exc}"
     return info
 
 
 def analyze_fixture_page(region, fx):
     url = SBA_BASE + fx["path"]
-    r = fetch(url)
-    markup = r["html"]
-    text = strip_tags(markup)
     slug = fx["slug"]
-    hrefs = []
-    for h in re.findall(r'href=["\'](/[^"\']+)["\']', markup):
-        h = html_lib.unescape(h)
-        if (slug in h or "?" in h or "market" in h or "over" in h) and h not in hrefs:
-            hrefs.append(h)
-    emb = embedded_json(markup)
-    name = f"fixture_{region}_{fx['slug']}"
     info = {
-        "region": region, "url": url, "slug": slug, "date": fx["date"], "via": r["via"],
-        "status": r["status"], "seconds": r.get("seconds"), "error": r["error"],
-        "books": books_in(markup),
-        "last_movement": (re.search(r"Last odds movement[^.<]{0,40}", text) or [None])[0],
-        "kickoff_text": re.findall(r"(?:Today|Tomorrow|\d{1,2}\s\w{3})\s+\d{1,2}:\d{2}", text)[:4],
-        "datetime_attrs": re.findall(r'datetime=["\']([^"\']+)["\']', markup)[:5],
-        "market_tabs_seen": [t for t in ("1X2", "Over/Under", "GG/NG", "Double Chance", "DC") if t.lower() in text.lower()],
-        "related_hrefs": hrefs[:30],
-        "embedded_json": [{k: v for k, v in e.items() if k != "body"} for e in emb],
-        "snippet": fixture_snippet(markup),
-        "odds_numbers": len(ODDS_NUM_RE.findall(text)),
+        "region": region, "url": url, "slug": slug, "date": fx["date"], "via": None,
+        "status": None, "seconds": None, "error": None, "books": [],
+        "last_movement": None, "kickoff_text": [], "datetime_attrs": [],
+        "market_tabs_seen": [], "market_hooks": {}, "related_hrefs": [],
+        "ld_json_blocks": [], "embedded_json": [], "snippet": "", "odds_numbers": 0,
     }
-    save_text(OUT / "sba" / f"{name}.html", markup)
-    for i, e in enumerate(emb):
-        if e["has_book_names"] or e["bytes"] > 5000:
-            save_text(OUT / "sba" / f"{name}_embedded{i + 1}.txt", e["body"][:400_000])
+    try:
+        r = fetch(url)
+        markup = r["html"]
+        text = strip_tags(markup)
+        hrefs = []
+        for h in re.findall(r'href=["\'](/[^"\']+)["\']', markup):
+            h = html_lib.unescape(h)
+            if (slug in h or "?" in h or "market" in h or "over" in h) and h not in hrefs:
+                hrefs.append(h)
+        ld_blocks = extract_ld_json_blocks(markup)
+        emb = embedded_json(markup)
+        hooks = analyze_market_hooks(markup)
+        tabs_seen = [t for t, h in hooks.items() if h.get("matched_in_html")]
+        info.update({
+            "via": r["via"], "status": r["status"], "seconds": r.get("seconds"),
+            "error": r["error"], "books": books_in(markup),
+            "last_movement": (re.search(r"Last odds movement[^.<]{0,40}", text) or [None])[0],
+            "kickoff_text": re.findall(r"(?:Today|Tomorrow|\d{1,2}\s\w{3})\s+\d{1,2}:\d{2}", text)[:4],
+            "datetime_attrs": re.findall(r'datetime=["\']([^"\']+)["\']', markup)[:5],
+            "market_tabs_seen": tabs_seen,
+            "market_hooks": hooks,
+            "related_hrefs": hrefs[:30],
+            "ld_json_blocks": ld_blocks,
+            "embedded_json": [{k: v for k, v in e.items() if k != "body"} for e in emb],
+            "snippet": extract_table_snippet(markup),
+            "odds_numbers": len(ODDS_NUM_RE.findall(text)),
+        })
+        name = f"fixture_{region}_{slug}"
+        save_text(OUT / "sba" / f"{name}.html", markup)
+        save_text(OUT / "sba" / f"{name}_table_snippet.html", info["snippet"])
+        for i, e in enumerate(emb):
+            if e["has_book_names"] or e["bytes"] > 5000:
+                save_text(OUT / "sba" / f"{name}_embedded{i + 1}.txt", e["body"][:400_000])
+    except Exception as exc:
+        info["error"] = f"{type(exc).__name__}: {exc}"
     return info
 
 
@@ -273,65 +398,94 @@ def sba_part(report):
 
 
 # ---------------------------------------------------------------- Oddspedia
-def set_geo(url, geo):
-    parts = urlparse(url)
+def build_odds_url(base_url, geo, popular_flag, page_num, start_iso, end_iso):
+    parts = urlparse(base_url)
     pairs = parse_qsl(parts.query, keep_blank_values=True)
-    out, seen_geo, seen_bgeo = [], False, False
+    overrides = {
+        "geoCode": geo,
+        "bookmakerGeoCode": geo,
+        "startDate": start_iso,
+        "endDate": end_iso,
+        "perPage": str(PER_PAGE),
+        "popularLeaguesOnly": str(popular_flag),
+        "page": str(page_num),
+    }
+    out, seen = [], set()
     for k, v in pairs:
-        if k == "geoCode":
-            out.append((k, geo))
-            seen_geo = True
-        elif k == "bookmakerGeoCode":
-            out.append((k, geo))
-            seen_bgeo = True
+        if k in overrides:
+            out.append((k, overrides[k]))
+            seen.add(k)
         else:
             out.append((k, v))
-    if not seen_geo:
-        out.append(("geoCode", geo))
-    if not seen_bgeo:
-        out.append(("bookmakerGeoCode", geo))
+    for k, val in overrides.items():
+        if k not in seen:
+            out.append((k, val))
     return urlunparse(parts._replace(query=urlencode(out)))
 
 
-def collect_books(obj, names, ids, depth=0):
-    if depth > 12:
+def is_match_object(obj):
+    if not isinstance(obj, dict):
+        return False
+    keys_low = {str(k).lower() for k in obj.keys()}
+    has_home = any(h in keys_low for h in ("home", "home_team", "hometeam", "team1", "home_name", "ht"))
+    has_away = any(a in keys_low for a in ("away", "away_team", "awayteam", "team2", "away_name", "at"))
+    has_odds = any(o in keys_low for o in ("odds", "odd", "markets", "max_odds", "bookmakers", "offers", "match_id", "id"))
+    return (has_home and has_away) or ("home_team" in keys_low and has_odds) or ("away_team" in keys_low and has_odds)
+
+
+def find_match_list(obj, depth=0):
+    if depth > 8:
+        return []
+    if isinstance(obj, list):
+        if obj and any(is_match_object(x) for x in obj[:10]):
+            return [x for x in obj if isinstance(x, dict)]
+        best = []
+        for x in obj[:50]:
+            sub = find_match_list(x, depth + 1)
+            if len(sub) > len(best):
+                best = sub
+        return best
+    if isinstance(obj, dict):
+        # Prefer keys that explicitly name matches/events/fixtures first
+        priority_keys = sorted(
+            obj.keys(),
+            key=lambda k: 0 if any(w in str(k).lower() for w in ("match", "event", "fixture", "data", "items")) else 1,
+        )
+        best = []
+        for k in priority_keys:
+            sub = find_match_list(obj[k], depth + 1)
+            if len(sub) > len(best):
+                best = sub
+        return best
+    return []
+
+
+def collect_books_and_odd_names(obj, book_counts, odd_names, idmap, depth=0):
+    if depth > 14:
         return
     if isinstance(obj, dict):
+        if "odd_name" in obj and isinstance(obj["odd_name"], str):
+            odd_names[obj["odd_name"]] += 1
         for k, v in obj.items():
+            if str(k).lower() == "link":
+                continue
             lk = str(k).lower()
-            if "bookmaker" in lk or "bookie" in lk:
+            if "bookmaker" in lk or "bookie" in lk or lk in ("bid", "bookmaker_id", "bookie_id"):
                 if isinstance(v, str):
-                    names[v] += 1
+                    mapped = idmap.get(v, v)
+                    book_counts[mapped] += 1
                 elif isinstance(v, (int, float)) and not isinstance(v, bool):
-                    ids[str(int(v))] += 1
+                    b_id = str(int(v))
+                    book_counts[idmap.get(b_id, f"id:{b_id}")] += 1
                 elif isinstance(v, dict):
                     for nk in ("name", "bookmaker_name", "title", "slug"):
                         if isinstance(v.get(nk), str):
-                            names[v[nk]] += 1
+                            book_counts[v[nk]] += 1
                             break
-            collect_books(v, names, ids, depth + 1)
+            collect_books_and_odd_names(v, book_counts, odd_names, idmap, depth + 1)
     elif isinstance(obj, list):
         for x in obj:
-            collect_books(x, names, ids, depth + 1)
-
-
-def largest_list(obj, depth=0):
-    best = []
-    if depth > 6:
-        return best
-    if isinstance(obj, list):
-        if obj and all(isinstance(x, dict) for x in obj[:5]):
-            best = obj
-        for x in obj[:50]:
-            sub = largest_list(x, depth + 1)
-            if len(sub) > len(best):
-                best = sub
-    elif isinstance(obj, dict):
-        for v in obj.values():
-            sub = largest_list(v, depth + 1)
-            if len(sub) > len(best):
-                best = sub
-    return best
+            collect_books_and_odd_names(x, book_counts, odd_names, idmap, depth + 1)
 
 
 def build_idmap(data):
@@ -346,45 +500,72 @@ def build_idmap(data):
                     if isinstance(o.get(nk), str):
                         idmap[str(o["id"])] = o[nk]
                         break
-            for v in o.values():
-                walk(v, depth + 1)
+            for k, v in o.items():
+                if str(k).lower() != "link":
+                    walk(v, depth + 1)
         elif isinstance(o, list):
             for x in o:
                 walk(x, depth + 1)
 
-    walk(data)
+    walk(scrub_links(data))
     return idmap
 
 
-def analyze_odds_response(status, text, idmap, want_sample=False):
-    out = {"status": status, "bytes": len(text or "")}
-    try:
-        data = json.loads(text)
-    except Exception:
-        out["error"] = "not json: " + collapse(to_text(text), 160)
-        return out
-    names, ids = Counter(), Counter()
-    collect_books(data, names, ids)
-    resolved = Counter(names)
-    for i, c in ids.items():
-        resolved[idmap.get(i, f"id:{i}")] += c
-    items = largest_list(data)
-    out["matches"] = len(items)
-    out["first_item_keys"] = sorted(items[0].keys())[:40] if items else []
-    out["bookmakers"] = dict(resolved.most_common(25))
-    out["allowlisted_present"] = sorted({b for b in resolved if any(re.search(p, b, re.I) for n, p in BOOKS.items() if n in ALLOWLIST)})
-    out["odds_numbers"] = len(ODDS_NUM_RE.findall(text))
-    out["top_level_keys"] = sorted(data.keys())[:20] if isinstance(data, dict) else "list"
-    if want_sample and items:
-        out["sample_item"] = json.dumps(items[0], ensure_ascii=False)[:1800]
-    return out
+def extract_odd_value_bookie_bid_paths(obj, prefix="", found=None, depth=0):
+    if found is None:
+        found = {}
+    if depth > 8:
+        return found
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if str(k).lower() == "link":
+                continue
+            p = f"{prefix}.{k}" if prefix else str(k)
+            kl = str(k).lower()
+            if kl in ("value", "odd", "odds", "price", "bookie", "bookmaker", "bookmaker_id", "bid", "odd_name"):
+                found.setdefault(kl, [])
+                if p not in found[kl] and len(found[kl]) < 5:
+                    found[kl].append(p)
+            extract_odd_value_bookie_bid_paths(v, p, found, depth + 1)
+    elif isinstance(obj, list):
+        for x in obj[:3]:
+            extract_odd_value_bookie_bid_paths(x, f"{prefix}[]", found, depth + 1)
+    return found
+
+
+def analyze_matches_payload(matches, idmap):
+    book_freq = Counter()
+    odd_names = Counter()
+    for m in matches:
+        collect_books_and_odd_names(scrub_links(m), book_freq, odd_names, idmap)
+    present_names_lower = {k.lower() for k in book_freq.keys()}
+    targets_found = {}
+    for tb in TARGET_BOOKS_CHECK:
+        pat = BOOKS.get(tb, rf"\b{re.escape(tb)}\b")
+        matched = any(re.search(pat, k, re.I) for k in book_freq.keys()) or (tb.lower() in present_names_lower)
+        targets_found[tb] = matched
+    sample_clean = scrub_links(matches[0]) if matches else {}
+    structure = {
+        "match_keys": sorted(sample_clean.keys())[:45] if isinstance(sample_clean, dict) else [],
+        "odd_names_top": dict(odd_names.most_common(25)),
+        "field_paths": extract_odd_value_bookie_bid_paths(sample_clean),
+        "sample_match": json.dumps(sample_clean, ensure_ascii=False)[:1800] if sample_clean else "",
+    }
+    return {
+        "match_count": len(matches),
+        "book_frequency": dict(book_freq.most_common(40)),
+        "target_books_present": targets_found,
+        "structure": structure,
+    }
 
 
 def js_fetch(page, url):
     try:
         r = page.evaluate(
             "async (u) => { const r = await fetch(u, {credentials: 'include'});"
-            " const t = await r.text(); return {status: r.status, text: t}; }", url)
+            " const t = await r.text(); return {status: r.status, text: t}; }",
+            url,
+        )
         return r["status"], r["text"]
     except Exception as exc:
         try:
@@ -395,14 +576,28 @@ def js_fetch(page, url):
 
 
 def oddspedia_part(report):
-    part = {"pages": [], "odds_url": None, "odds_params": None, "geo": {}, "calls_seen": [],
-            "cookie_reuse": {}, "log": []}
+    part = {
+        "pages": [],
+        "odds_url": None,
+        "odds_params": None,
+        "window_utc": {},
+        "geo_combos": {},
+        "calls_seen": [],
+        "cookie_reuse": {"immediate": None, "after_5m": None},
+        "log": [],
+    }
     report["oddspedia"] = part
     try:
         from scrapling.fetchers import StealthySession
     except Exception as exc:
         part["error"] = f"scrapling import failed: {exc}"
         return
+
+    now_dt = datetime.now(timezone.utc)
+    end_dt = now_dt + timedelta(hours=48)
+    start_iso = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    end_iso = end_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    part["window_utc"] = {"start": start_iso, "end": end_iso}
 
     state = {"seen": [], "cookies": [], "ua": None}
 
@@ -432,12 +627,13 @@ def oddspedia_part(report):
                 page.wait_for_timeout(1500)
                 if any(ODDS_ENDPOINT in s["url"] for s in state["seen"]):
                     break
-            for _ in range(4):
+            for _ in range(3):
                 try:
-                    page.mouse.wheel(0, 2500)
-                    page.wait_for_timeout(700)
+                    page.mouse.wheel(0, 2000)
+                    page.wait_for_timeout(600)
                 except Exception:
                     break
+
             idmap = {}
             for s in state["seen"]:
                 if "getBookmakers" in s["url"] and s["body"]:
@@ -446,21 +642,56 @@ def oddspedia_part(report):
                     except Exception:
                         pass
             part["idmap_size"] = len(idmap)
+
             base = next((s for s in state["seen"] if ODDS_ENDPOINT in s["url"] and s["body"]), None)
             if not base:
-                log.append(f"{ODDS_ENDPOINT} not seen on this page")
+                log.append(f"{ODDS_ENDPOINT} not seen on /odds")
                 return page
+
             part["odds_url"] = base["url"]
             part["odds_params"] = dict(parse_qsl(urlparse(base["url"]).query, keep_blank_values=True))
             save_text(OUT / "oddspedia" / "odds_call_url.txt", base["url"])
-            part["geo"]["captured"] = analyze_odds_response(base["status"], base["body"], idmap, want_sample=True)
+
             for geo in GEOS:
-                url = set_geo(base["url"], geo)
-                status, text = js_fetch(page, url)
-                part["geo"][geo] = analyze_odds_response(status, text, idmap, want_sample=(geo in ("UG", "KE")))
-                part["geo"][geo]["url"] = url
-                save_text(OUT / "oddspedia" / f"odds_geo_{geo}.json", to_text(text))
-                page.wait_for_timeout(800)
+                for pop in POPULAR_FLAGS:
+                    combo_key = f"{geo}_pop{pop}"
+                    combo_records = []
+                    agg_matches = []
+                    for page_num in range(1, MAX_PAGES_PER_COMBO + 1):
+                        req_url = build_odds_url(base["url"], geo, pop, page_num, start_iso, end_iso)
+                        status, text = js_fetch(page, req_url)
+                        page_matches = []
+                        parse_err = None
+                        try:
+                            parsed = json.loads(text)
+                            page_matches = find_match_list(scrub_links(parsed))
+                        except Exception as exc:
+                            parse_err = f"{type(exc).__name__}: {exc}"
+                        combo_records.append({
+                            "page": page_num,
+                            "status": status,
+                            "bytes": len(text or ""),
+                            "page_matches": len(page_matches),
+                            "error": parse_err,
+                        })
+                        agg_matches.extend(page_matches)
+                        save_text(
+                            OUT / "oddspedia" / f"odds_{geo}_pop{pop}_p{page_num}.json",
+                            json.dumps(scrub_links(json.loads(text)), ensure_ascii=False) if not parse_err else to_text(text),
+                        )
+                        page.wait_for_timeout(600)
+                        if parse_err or len(page_matches) < PER_PAGE:
+                            break
+
+                    summary = analyze_matches_payload(agg_matches, idmap)
+                    summary["pages_fetched"] = combo_records
+                    part["geo_combos"][combo_key] = summary
+                    print(
+                        f"   oddspedia {combo_key}: matches={summary['match_count']} "
+                        f"pages={len(combo_records)}",
+                        flush=True,
+                    )
+
             try:
                 state["cookies"] = page.context.cookies()
                 state["ua"] = page.evaluate("navigator.userAgent")
@@ -474,107 +705,178 @@ def oddspedia_part(report):
         session_cm = StealthySession(headless=True, record_requests=True, solve_cloudflare=True)
     except Exception:
         session_cm = StealthySession(headless=True, solve_cloudflare=True)
+
     with session_cm as session:
-        for url in ODDSPEDIA_URLS:
-            t0 = time.time()
-            entry = {"url": url}
+        t0 = time.time()
+        entry = {"url": ODDSPEDIA_ODDS_URL}
+        try:
+            kwargs = dict(network_idle=True, timeout=BROWSER_TIMEOUT_MS, wait=2000, page_action=action)
             try:
-                kwargs = dict(network_idle=True, timeout=BROWSER_TIMEOUT_MS, wait=2000, page_action=action)
-                try:
-                    page = session.fetch(url, page_setup=setup, **kwargs)
-                except TypeError:
-                    page = session.fetch(url, **kwargs)
-                entry["status"] = getattr(page, "status", None)
-            except Exception as exc:
-                entry["error"] = f"{type(exc).__name__}: {exc}"
-                entry["trace"] = traceback.format_exc()[-800:]
-            entry["seconds"] = round(time.time() - t0, 1)
-            part["pages"].append(entry)
-            if part["odds_url"]:
-                break
+                page = session.fetch(ODDSPEDIA_ODDS_URL, page_setup=setup, **kwargs)
+            except TypeError:
+                page = session.fetch(ODDSPEDIA_ODDS_URL, **kwargs)
+            entry["status"] = getattr(page, "status", None)
+        except Exception as exc:
+            entry["error"] = f"{type(exc).__name__}: {exc}"
+            entry["trace"] = traceback.format_exc()[-800:]
+        entry["seconds"] = round(time.time() - t0, 1)
+        part["pages"].append(entry)
 
     part["calls_seen"] = sorted({urlparse(s["url"]).path.rsplit("/", 1)[-1] for s in state["seen"]})
-    # can plain fast HTTP reuse the browser's cookies?
-    if part["odds_url"] and state["cookies"]:
+
+    # Cookie reuse: immediate plain Fetcher call, then again after 5-minute wait
+    def run_plain_cookie_check(label):
+        t_start = time.time()
+        if not part.get("odds_url") or not state.get("cookies"):
+            return {"status": None, "seconds": 0.0, "error": "missing odds_url or browser cookies"}
         try:
             from scrapling.fetchers import Fetcher
-            test_url = set_geo(part["odds_url"], "UG")
+            test_url = build_odds_url(part["odds_url"], "UG", 0, 1, start_iso, end_iso)
             cookies = {c["name"]: c["value"] for c in state["cookies"]}
-            part["cookie_names"] = sorted(cookies.keys())
-            for label, kw in (("chrome_tls_same_ua", dict(impersonate="chrome", headers={"User-Agent": state["ua"] or ""})),
-                              ("plain", {})):
-                try:
-                    r = Fetcher.get(test_url, cookies=cookies, timeout=HTTP_TIMEOUT_S, **kw)
-                    body = to_text(getattr(r, "body", b""))
-                    part["cookie_reuse"][label] = {"status": getattr(r, "status", None), "bytes": len(body),
-                                                   "json": body.lstrip()[:1] in ("{", "[")}
-                except Exception as exc:
-                    part["cookie_reuse"][label] = {"error": f"{type(exc).__name__}: {exc}"}
+            headers = {"User-Agent": state["ua"]} if state.get("ua") else {}
+            r = Fetcher.get(test_url, cookies=cookies, headers=headers, impersonate="chrome", timeout=HTTP_TIMEOUT_S)
+            body = to_text(getattr(r, "body", b""))
+            return {
+                "status": getattr(r, "status", None),
+                "seconds": round(time.time() - t_start, 2),
+                "bytes": len(body),
+                "json": body.lstrip()[:1] in ("{", "["),
+                "error": None,
+            }
         except Exception as exc:
-            part["cookie_reuse"]["error"] = f"{type(exc).__name__}: {exc}"
+            return {
+                "status": None,
+                "seconds": round(time.time() - t_start, 2),
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+
+    part["cookie_reuse"]["immediate"] = run_plain_cookie_check("immediate")
+    print(f"   oddspedia cookie reuse immediate: {part['cookie_reuse']['immediate']}", flush=True)
+    time.sleep(COOKIE_WAIT_S)
+    part["cookie_reuse"]["after_5m"] = run_plain_cookie_check("after_5m")
+    print(f"   oddspedia cookie reuse after 5m: {part['cookie_reuse']['after_5m']}", flush=True)
 
 
 # ---------------------------------------------------------------- report
 def render_md(report):
-    L = [f"# Probe round 2", "", f"Run at {utcnow()} UTC", ""]
+    L = ["# Probe round 3", "", f"Run at {utcnow()} UTC", ""]
     sba = report.get("sba")
     if sba:
-        L += [f"## SureBetAfrica (today UTC {sba['today_utc']})", "",
-              "| page | via | status | fixtures | dates | stale? | books | today times |",
-              "|---|---|---|---|---|---|---|---|"]
+        L += [
+            f"## SureBetAfrica (today UTC {sba['today_utc']})", "",
+            "| page | via | status | fixtures | dates | stale? | books | today times |",
+            "|---|---|---|---|---|---|---|---|",
+        ]
         rows = list(sba["region_pages"].values()) + sba["league_pages"]
         for p in rows:
             d = p["dates"]
             L.append("| {l} | {v} | {s} | {n} | {a}..{b} | {st} | {bk} | {tt} |".format(
                 l=p["label"], v=p["via"], s=p["status"], n=p["fixture_count"], a=d["min"], b=d["max"],
-                st=d["stale"], bk=", ".join(p["books"]) or "-", tt=len(p["today_times"])))
-        L += ["", "### Fixture pages", "",
-              "| region | fixture | status | books | allowlisted | last movement | tabs |", "|---|---|---|---|---|---|---|"]
+                st=d["stale"], bk=", ".join(p["books"]) or "-", tt=len(p["today_times"]),
+            ))
+        L += [
+            "", "### Fixture pages", "",
+            "| region | fixture | status | books | allowlisted | last movement | tabs |",
+            "|---|---|---|---|---|---|---|",
+        ]
         for f in sba["fixture_pages"]:
             allow = [b for b in f["books"] if b in ALLOWLIST]
             L.append("| {r} | {sl} {d} | {s} | {bk} | {al} | {lm} | {tb} |".format(
-                r=f["region"], sl=f["slug"], d=f["date"], s=f["status"], bk=", ".join(f["books"]) or "-",
-                al=", ".join(allow) or "-", lm=f["last_movement"] or "-", tb=", ".join(f["market_tabs_seen"]) or "-"))
-        L += ["", "### Page structure notes (first fixture page per region)", ""]
+                r=f["region"], sl=f["slug"], d=f["date"], s=f["status"],
+                bk=", ".join(f["books"]) or "-", al=", ".join(allow) or "-",
+                lm=f["last_movement"] or "-", tb=", ".join(f["market_tabs_seen"]) or "-",
+            ))
+
+        L += ["", "### Full ld+json blocks per fixture page", ""]
+        for f in sba["fixture_pages"]:
+            L.append(f"**{f['region']} / {f['slug']} ({f['date']})**")
+            ld_blocks = f.get("ld_json_blocks") or []
+            if not ld_blocks:
+                L.append("- No ld+json blocks found.")
+            else:
+                for idx, blk in enumerate(ld_blocks, start=1):
+                    pretty = json.dumps(blk["parsed"], indent=2, ensure_ascii=False) if blk.get("parsed") is not None else blk["raw"]
+                    L += [f"ld+json #{idx} ({blk['bytes']} bytes):", "```json", pretty[:4500], "```"]
+            L.append("")
+
+        L += ["### Market tab hooks (Over/Under, GG/NG, Double Chance)", ""]
+        for f in sba["fixture_pages"]:
+            hooks = f.get("market_hooks") or {}
+            summary_parts = []
+            for mkt, hinfo in hooks.items():
+                h_str = "; ".join(hinfo.get("sample_hooks") or []) or "no tag attrs matched"
+                summary_parts.append(f"{mkt} [seen={hinfo.get('matched_in_html')}]: {h_str}")
+            L.append(f"- **{f['region']} / {f['slug']}**: " + " | ".join(summary_parts))
+
+        L += ["", "### Bookmaker table & league card HTML (stripped head/script/style)", ""]
         shown = set()
         for f in sba["fixture_pages"]:
             if f["region"] in shown:
                 continue
             shown.add(f["region"])
-            L.append(f"**{f['region']} / {f['slug']}**")
-            L.append(f"- kickoff text: {f['kickoff_text']}; datetime attrs: {f['datetime_attrs']}")
-            L.append(f"- embedded JSON: {f['embedded_json'] or 'none found'}")
-            L.append(f"- related links: {f['related_hrefs'][:12]}")
-            L.append(f"- bookmaker row HTML (collapsed, 900 chars): `{f['snippet'][:900]}`")
-            L.append("")
+            L.append(f"**Fixture table snippet — {f['region']} / {f['slug']}**: `{collapse(f.get('snippet') or '', 700)}`")
+        for lp in sba["league_pages"]:
+            if lp.get("card_snippet"):
+                L.append(f"**League card snippet — {lp['label']}**: `{collapse(lp['card_snippet'], 600)}`")
+                break
+
         for p in rows:
             if p.get("error"):
                 L.append(f"- ERROR {p['label']}: {p['error']}")
+
     op = report.get("oddspedia")
     if op:
         L += ["", "## Oddspedia", ""]
         if op.get("error"):
             L.append(f"ERROR: {op['error']}")
-        L.append(f"- odds call captured: **{bool(op.get('odds_url'))}**; calls seen: {op.get('calls_seen')}")
+        win = op.get("window_utc") or {}
+        L.append(f"- odds call captured: **{bool(op.get('odds_url'))}**; window UTC: {win.get('start')} -> {win.get('end')}; calls seen: {op.get('calls_seen')}")
         if op.get("odds_url"):
             L.append(f"- FULL URL: {op['odds_url']}")
-            L.append(f"- params: {op.get('odds_params')}")
-        L += ["", "| geo | status | items (largest list, approx) | bookmakers returned | allowlisted present |", "|---|---|---|---|---|"]
-        for geo, g in op.get("geo", {}).items():
-            L.append("| {g} | {s} | {m} | {b} | {a} |".format(
-                g=geo, s=g.get("status"), m=g.get("matches", "-"),
-                b=", ".join(list(g.get("bookmakers", {}).keys())[:12]) or g.get("error", "-"),
-                a=", ".join(g.get("allowlisted_present", [])) or "-"))
-        for geo in ("captured", "UG"):
-            g = op.get("geo", {}).get(geo)
-            if g and g.get("sample_item"):
-                L += ["", f"Sample match item ({geo}), keys {g.get('first_item_keys')}:", "", "```", g["sample_item"], "```"]
+        L += [
+            "", "| geo_pop | matches | pages | top bookmakers (count) | target books present |",
+            "|---|---|---|---|---|",
+        ]
+        for combo_key, g in (op.get("geo_combos") or {}).items():
+            bf = g.get("book_frequency") or {}
+            top_b = ", ".join(f"{k}:{v}" for k, v in list(bf.items())[:8]) or "-"
+            tbp = g.get("target_books_present") or {}
+            found_targets = ", ".join(k for k, v in tbp.items() if v) or "-"
+            L.append(f"| {combo_key} | {g.get('match_count', 0)} | {len(g.get('pages_fetched') or [])} | {top_b} | {found_targets} |")
+
+        struct_shown = False
+        for combo_key, g in (op.get("geo_combos") or {}).items():
+            st = g.get("structure") or {}
+            if st.get("match_keys") or st.get("odd_names_top"):
+                L += [
+                    "", f"### Match object structure ({combo_key})",
+                    f"- keys: {st.get('match_keys')}",
+                    f"- odd_name values: {st.get('odd_names_top')}",
+                    f"- field paths (value/bookie/bid): {st.get('field_paths')}",
+                ]
+                if st.get("sample_match"):
+                    L += ["```json", st["sample_match"][:1200], "```"]
+                struct_shown = True
                 break
-        L += ["", f"- cookie reuse test (plain HTTP after browser): {op.get('cookie_reuse')}",
-              f"- browser attempts: {op.get('pages')}", f"- log: {op.get('log')}"]
+        if not struct_shown:
+            L.append("- No match object structure extracted.")
+
+        cr = op.get("cookie_reuse") or {}
+        L += [
+            "",
+            f"- cookie reuse immediate: {cr.get('immediate')}",
+            f"- cookie reuse after 5m: {cr.get('after_5m')}",
+            f"- browser attempts: {op.get('pages')}",
+            f"- log: {op.get('log')}",
+        ]
+
     if report.get("errors"):
         L += ["", "## Errors", ""] + [f"- {e}" for e in report["errors"]]
-    return "\n".join(L) + "\n"
+
+    out_md = "\n".join(L) + "\n"
+    if len(out_md.encode("utf-8")) > 19_500:
+        out_md = out_md[:19_000] + "\n\n...(truncated for ~20 KB report.md budget; see report.json)\n"
+    return out_md
 
 
 def main():
