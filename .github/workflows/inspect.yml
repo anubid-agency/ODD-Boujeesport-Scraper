@@ -1,0 +1,36 @@
+name: Inspect market tabs
+
+# Manual only. Read-only: no D1, no secrets, nothing is written anywhere except the downloadable result.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # Plain HTTP only, so the browser download (scrapling install) is not needed.
+      - name: Install Scrapling
+        run: |
+          python -m pip install --upgrade pip
+          pip install "scrapling[fetchers]"
+
+      - name: Inspect SureBetAfrica market tabs
+        run: python inspect_markets.py
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: inspect-results
+          path: out/inspect/
+          retention-days: 14
