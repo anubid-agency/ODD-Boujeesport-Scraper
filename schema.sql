@@ -28,3 +28,17 @@ CREATE TABLE IF NOT EXISTS teams (
 );
 
 CREATE INDEX IF NOT EXISTS idx_matches_kickoff ON matches (kickoff);
+
+
+
+
+
+
+
+
+
+
+
+
+
+CREATE TABLE IF NOT EXISTS market_odds ( match_id TEXT NOT NULL, bookmaker TEXT NOT NULL, market TEXT NOT NULL, line REAL NOT NULL DEFAULT 0, p1 REAL, p2 REAL, p3 REAL, region TEXT, updated_at TEXT NOT NULL, PRIMARY KEY (match_id, bookmaker, market, line) ); CREATE INDEX IF NOT EXISTS idx_market_odds_match ON market_odds (match_id);
