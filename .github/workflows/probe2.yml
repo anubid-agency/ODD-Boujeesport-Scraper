@@ -1,4 +1,4 @@
-name: Probe odds sources (round 2)
+name: Probe odds sources (round 3)
 
 # Manual only: costs nothing until you press "Run workflow".
 on:
@@ -15,7 +15,7 @@ permissions:
 jobs:
   probe2:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
@@ -29,7 +29,7 @@ jobs:
           pip install "scrapling[fetchers]"
           scrapling install
 
-      - name: Run probe round 2
+      - name: Run probe round 3
         env:
           PROBE2_PARTS: ${{ inputs.parts }}
           PROBE2_OUT: out/probe2
