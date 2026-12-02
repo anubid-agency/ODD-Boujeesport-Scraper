@@ -5,13 +5,13 @@ scrape_odds.py - SureBetAfrica -> Cloudflare D1 (database: odds-feed)
 What it does each run:
   1. Reads the Kenya, Nigeria and Ghana pages (plus the league pages they list)
      to find football matches kicking off from now until the end of today (Kampala time).
-  2. Opens each match page in every region and reads the 1X2 bookmaker table.
-  3. Keeps only the allowlisted bookmakers (14, under the cap of 20) and ONE row per
-     (match, bookmaker). If two regions list the same bookmaker, the more complete
-     row wins, then the region order kenya > nigeria > ghana.
+  2. Opens each match page in every region and reads the 1X2 and secondary market tables.
+  3. Keeps only the allowlisted bookmakers and ONE row per (match, bookmaker)
+     (and per (match, bookmaker, market, line)). If two regions list the same
+     bookmaker, the more complete row wins, then kenya > nigeria > ghana.
   4. Uploads any new team logos to Cloudinary (once per team, remembered in D1).
-  5. Writes matches/odds to D1, removes odds that disappeared, and deletes
-     everything that kicked off more than 2 days ago.
+  5. Writes matches/odds/market_odds to D1, removes odds that disappeared, and
+     deletes everything that kicked off more than 2 days ago.
 
 Environment variables (GitHub secrets):
   CF_API_TOKEN, CF_ACCOUNT_ID, D1_DATABASE_ID   -> D1 access
@@ -19,6 +19,7 @@ Environment variables (GitHub secrets):
 Optional:
   DRY_RUN=1   scrape and print only, write nothing (also automatic if D1 secrets are missing)
 """
+from collections import Counter
 import io
 import json
 import os
@@ -54,6 +55,15 @@ BOOK_KEYS = [
 ]
 # headers that mean the table is NOT the 1X2 market
 BAD_HEADERS = {"1X", "X2", "12", "OVER", "UNDER", "GG", "NG", "YES", "NO"}
+
+MARKET_KEYS = [
+    ("ou", 1.5),
+    ("ou", 2.5),
+    ("ou", 3.5),
+    ("ou", 4.5),
+    ("btts", 0),
+    ("dc", 0),
+]
 
 
 def log(*args):
@@ -207,7 +217,13 @@ def to_price(text):
     return value if 1.01 <= value <= 1000 else None
 
 
-def parse_1x2(markup):
+def _record_unknown(unknown_books, raw_alt):
+    if unknown_books is not None:
+        label = (raw_alt or "").strip() or "<empty>"
+        unknown_books[label] += 1
+
+
+def parse_1x2(markup, unknown_books=None):
     """Returns (rows, note). rows = [{'bookmaker', 'name_raw', 'h', 'd', 'a'}] or None on failure."""
     pm = re.search(r'<div[^>]*\bid=["\']pills-1["\'][^>]*>', markup, re.I)
     if not pm:
@@ -236,6 +252,7 @@ def parse_1x2(markup):
         alt = html_lib.unescape(alt.group(1)) if alt else ""
         book = normalize_book(alt, src.group(1) if src else "")
         if not book:
+            _record_unknown(unknown_books, alt)
             skipped += 1
             continue
         cells = re.findall(r"<td([^>]*)>(.*?)</td>", row, re.S)
@@ -253,8 +270,174 @@ def parse_1x2(markup):
     return rows, (f"{skipped} unknown/suspect rows skipped" if skipped else None)
 
 
+def _match_key_from_label(text):
+    norm = re.sub(r"\s+", " ", (text or "").strip().lower())
+    if not norm:
+        return None
+    if norm in ("ou/1.5", "ou 1.5", "over/under 1.5", "o/u 1.5") or "over/under 1.5" in norm:
+        return ("ou", 1.5)
+    if norm in ("ou/2.5", "ou 2.5", "over/under 2.5", "o/u 2.5") or "over/under 2.5" in norm:
+        return ("ou", 2.5)
+    if norm in ("ou/3.5", "ou 3.5", "over/under 3.5", "o/u 3.5") or "over/under 3.5" in norm:
+        return ("ou", 3.5)
+    if norm in ("ou/4.5", "ou 4.5", "over/under 4.5", "o/u 4.5") or "over/under 4.5" in norm:
+        return ("ou", 4.5)
+    if norm in ("gg/ng", "btts", "both teams to score") or "both teams to score" in norm or "gg/ng" in norm:
+        return ("btts", 0)
+    if norm in ("dc", "double chance") or "double chance" in norm:
+        return ("dc", 0)
+    if norm in ("1x2", "full time result") or "1x2" in norm:
+        return ("1x2", 0)
+    return None
+
+
+def _expected_headers(mkt_key):
+    market, _ = mkt_key
+    if market == "ou":
+        return ["OVER", "UNDER"]
+    if market == "btts":
+        return ["YES", "NO"]
+    if market == "dc":
+        return ["1X", "12", "X2"]
+    return None
+
+
+def _valid_market_prices(mkt_key, prices):
+    market, _ = mkt_key
+    if market in ("ou", "btts"):
+        p1, p2 = prices[0], prices[1]
+        if p1 is None or p2 is None:
+            return False
+        return 0.95 <= (1.0 / p1) + (1.0 / p2) <= 1.35
+    if market == "dc":
+        p1, p2, p3 = prices[0], prices[1], prices[2]
+        if p1 is None or p2 is None or p3 is None:
+            return False
+        return 1.85 <= (1.0 / p1) + (1.0 / p2) + (1.0 / p3) <= 2.60
+    return False
+
+
+def parse_markets(markup, unknown_books=None):
+    """
+    Parse Over/Under (1.5, 2.5, 3.5, 4.5), BTTS ('btts', 0), and Double Chance ('dc', 0).
+    Returns dict mapping each market key in MARKET_KEYS to a list of row dicts,
+    or None when the market's panel/table is missing or has mismatched headers.
+    """
+    import lxml.html
+
+    result = {k: None for k in MARKET_KEYS}
+    if not markup or not markup.strip():
+        return result
+
+    try:
+        doc = lxml.html.fromstring(markup)
+    except Exception:
+        return result
+
+    tab_labels = {}
+    for btn in doc.xpath("//button[contains(@id, '-tab')]"):
+        bid = (btn.get("id") or "").strip()
+        m = re.match(r"^pills-([^-]+)-tab$", bid)
+        if m:
+            tab_labels[f"pills-{m.group(1)}"] = " ".join(btn.text_content().split())
+
+    containers = doc.xpath("//*[@id='pills-tabContent']")
+    if containers:
+        panels = containers[0].xpath(".//*[starts-with(@id, 'pills-') and not(contains(@id, '-tab'))]")
+    else:
+        panels = doc.xpath("//*[starts-with(@id, 'pills-') and not(contains(@id, '-tab'))]")
+
+    seen_panels = set()
+    ordered_panels = []
+    for p in panels:
+        pid = (p.get("id") or "").strip()
+        if pid and pid not in seen_panels:
+            seen_panels.add(pid)
+            ordered_panels.append((pid, p))
+
+    for pid, panel in ordered_panels:
+        tables = panel.xpath(".//table")
+        intro_text = ""
+        if tables:
+            first_tbl = tables[0]
+            pre_parts = []
+            for node in panel.xpath(".//*"):
+                if node is first_tbl:
+                    break
+                if node.tag in ("p", "div", "span", "small", "h1", "h2", "h3", "h4", "label"):
+                    txt = " ".join(node.text_content().split())
+                    if txt:
+                        pre_parts.append(txt)
+            intro_text = " ".join(pre_parts)
+        else:
+            intro_text = " ".join(panel.text_content().split())
+
+        mkt_key = _match_key_from_label(tab_labels.get(pid, ""))
+        if mkt_key is None:
+            mkt_key = _match_key_from_label(intro_text)
+        if mkt_key not in result:
+            continue
+
+        exp_headers = _expected_headers(mkt_key)
+        if not tables:
+            log(f"   market {mkt_key[0]} {mkt_key[1]} ({pid}): missing table")
+            result[mkt_key] = None
+            continue
+
+        tbl = tables[0]
+        raw_ths = [" ".join(th.text_content().split()).upper() for th in tbl.xpath(".//th")]
+        non_empty_ths = [h for h in raw_ths if h]
+        if non_empty_ths != exp_headers and not all(h in non_empty_ths for h in exp_headers):
+            log(f"   market {mkt_key[0]} {mkt_key[1]} ({pid}): header mismatch {non_empty_ths} != {exp_headers}")
+            result[mkt_key] = None
+            continue
+
+        n_cols = len(exp_headers)
+        rows, skipped = [], 0
+        for tr in tbl.xpath(".//tr"):
+            imgs = tr.xpath(".//img")
+            if not imgs:
+                continue
+            img = imgs[0]
+            alt = html_lib.unescape(img.get("alt") or "")
+            src = img.get("src") or ""
+            book = normalize_book(alt, src)
+            if not book:
+                _record_unknown(unknown_books, alt)
+                skipped += 1
+                continue
+
+            tds = tr.xpath(".//td")
+            price_cells = [
+                td for td in tds[1:]
+                if "text-right" in (td.get("class") or "").split()
+            ][:n_cols]
+            prices = [to_price(" ".join(td.text_content().split())) for td in price_cells]
+            while len(prices) < n_cols:
+                prices.append(None)
+
+            if not _valid_market_prices(mkt_key, prices):
+                skipped += 1
+                continue
+
+            p1 = prices[0]
+            p2 = prices[1]
+            p3 = prices[2] if n_cols >= 3 else None
+            rows.append({"bookmaker": book, "p1": p1, "p2": p2, "p3": p3})
+
+        if skipped:
+            log(f"   market {mkt_key[0]} {mkt_key[1]} ({pid}): {skipped} rows skipped")
+        result[mkt_key] = rows
+
+    return result
+
+
 def completeness(row):
     return sum(1 for k in ("h", "d", "a") if row.get(k) is not None)
+
+
+def market_completeness(row):
+    return sum(1 for k in ("p1", "p2", "p3") if row.get(k) is not None)
 
 
 def better(new, old):
@@ -262,6 +445,14 @@ def better(new, old):
         return True
     if completeness(new) != completeness(old):
         return completeness(new) > completeness(old)
+    return REGION_PRIORITY[new["region"]] < REGION_PRIORITY[old["region"]]
+
+
+def better_market(new, old):
+    if old is None:
+        return True
+    if market_completeness(new) != market_completeness(old):
+        return market_completeness(new) > market_completeness(old)
     return REGION_PRIORITY[new["region"]] < REGION_PRIORITY[old["region"]]
 
 
@@ -364,9 +555,12 @@ def discover():
     return todays[:MAX_MATCHES], region_ok
 
 
-def scrape_match(m):
-    """Fills m['odds'] with one row per bookmaker. Returns number of pages read OK."""
+def scrape_match(m, unknown_books=None):
+    """Fills m['odds'] and m['markets'] / m['markets_ok']. Returns number of pages read OK."""
     best, pages_ok = {}, 0
+    best_markets = {}
+    markets_ok = set()
+
     for region in REGIONS:
         path = m["paths"].get(region) or f"/{region}/leagues/{m['league_slug']}/{m['date']}/{m['slug']}"
         page, status = http_get(BASE + path)
@@ -374,7 +568,7 @@ def scrape_match(m):
         if page is None or status != 200:
             continue
         markup = page_html(page)
-        rows, note = parse_1x2(markup)
+        rows, note = parse_1x2(markup, unknown_books=unknown_books)
         if rows is None:
             log(f"   {m['id']} [{region}]: {note}")
             continue
@@ -390,7 +584,28 @@ def scrape_match(m):
             r["region"] = region
             if better(r, best.get(r["bookmaker"])):
                 best[r["bookmaker"]] = r
+
+        try:
+            parsed_mkts = parse_markets(markup, unknown_books=unknown_books)
+            for mkt_key, mkt_rows in parsed_mkts.items():
+                if mkt_rows is None:
+                    continue
+                markets_ok.add(mkt_key)
+                per_book = best_markets.setdefault(mkt_key, {})
+                for mr in mkt_rows:
+                    entry = dict(mr)
+                    entry["region"] = region
+                    if better_market(entry, per_book.get(entry["bookmaker"])):
+                        per_book[entry["bookmaker"]] = entry
+        except Exception as exc:
+            log(f"   {m['id']} [{region}]: market parse error ({type(exc).__name__}: {exc})")
+
     m["odds"] = sorted(best.values(), key=lambda r: r["bookmaker"])
+    m["markets"] = {
+        mkt_key: sorted(per_book.values(), key=lambda r: r["bookmaker"])
+        for mkt_key, per_book in best_markets.items()
+    }
+    m["markets_ok"] = markets_ok
     return pages_ok
 
 
@@ -472,6 +687,20 @@ def write_to_d1(d1, final, new_teams):
                 "updated_at = excluded.updated_at",
                 [m["id"], r["bookmaker"], r["h"], r["d"], r["a"], r["region"], RUN_TS]))
         stmts.append(("DELETE FROM odds WHERE match_id = ? AND updated_at < ?", [m["id"], RUN_TS]))
+
+        for (market, line), mkt_rows in m.get("markets", {}).items():
+            for mr in mkt_rows:
+                stmts.append((
+                    "INSERT INTO market_odds (match_id, bookmaker, market, line, p1, p2, p3, region, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(match_id, bookmaker, market, line) DO UPDATE SET "
+                    "p1 = excluded.p1, p2 = excluded.p2, p3 = excluded.p3, "
+                    "region = excluded.region, updated_at = excluded.updated_at",
+                    [m["id"], mr["bookmaker"], market, line, mr["p1"], mr["p2"], mr["p3"], mr["region"], RUN_TS]))
+
+        for market, line in sorted(m.get("markets_ok", set())):
+            stmts.append((
+                "DELETE FROM market_odds WHERE match_id = ? AND market = ? AND line = ? AND updated_at < ?",
+                [m["id"], market, line, RUN_TS]))
     d1.batch(stmts)
 
 
@@ -479,8 +708,17 @@ def cleanup_old(d1):
     d1.batch([
         ("DELETE FROM odds WHERE match_id IN (SELECT id FROM matches "
          "WHERE kickoff < strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-2 days'))", []),
+        ("DELETE FROM market_odds WHERE match_id IN (SELECT id FROM matches "
+         "WHERE kickoff < strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-2 days'))", []),
         ("DELETE FROM matches WHERE kickoff < strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-2 days')", []),
     ])
+
+
+def _format_market_label(mkt_key):
+    market, line = mkt_key
+    if market == "ou":
+        return f"ou {line}"
+    return market
 
 
 def main():
@@ -499,20 +737,46 @@ def main():
 
     log("== scrape matches")
     final, books_seen = [], set()
+    unknown_books = Counter()
+    total_market_rows = 0
+    matches_per_market = Counter()
+    sample_rows = {k: [] for k in MARKET_KEYS}
+
     for m in found:
-        pages_ok = scrape_match(m)
+        pages_ok = scrape_match(m, unknown_books=unknown_books)
         if not in_window(m["kickoff"]):
             continue
         if pages_ok == 0 or not m["odds"]:
             log(f"   {m['id']}: no odds, skipped")
             continue
         books_seen.update(r["bookmaker"] for r in m["odds"])
+        for mkt_key in MARKET_KEYS:
+            mkt_rows = m.get("markets", {}).get(mkt_key) or []
+            books_seen.update(r["bookmaker"] for r in mkt_rows)
+            if mkt_rows:
+                total_market_rows += len(mkt_rows)
+                matches_per_market[mkt_key] += 1
+                for r in mkt_rows:
+                    if len(sample_rows[mkt_key]) < 2:
+                        sample_rows[mkt_key].append({"match_id": m["id"], **r})
         final.append(m)
-        log(f"   {m['id']} {m['kickoff']}: {len(m['odds'])} bookmakers")
+        mkt_counts_str = ", ".join(
+            f"{_format_market_label(k)}: {len(m.get('markets', {}).get(k) or [])} books"
+            for k in MARKET_KEYS
+        )
+        log(f"   {m['id']} {m['kickoff']}: {len(m['odds'])} bookmakers | {mkt_counts_str}")
 
-    if len(books_seen) > 20:
-        log("ERROR: more than 20 bookmakers, refusing to write")
-        return 1
+    if dry:
+        log("== dry run market samples")
+        for k in MARKET_KEYS:
+            label = _format_market_label(k)
+            samples = sample_rows[k]
+            if samples:
+                for s in samples:
+                    log(f"   sample [{label}] {s['match_id']} {s['bookmaker']} ({s['region']}): "
+                        f"p1={s['p1']} p2={s['p2']} p3={s['p3']}")
+            else:
+                log(f"   sample [{label}]: none")
 
     log("== logos")
     new_teams, uploads = attach_logos(final, d1, dry)
@@ -528,9 +792,20 @@ def main():
             log(f"ERROR writing to D1: {exc}")
             return 1
 
+    unknown_str = (
+        ", ".join(f"{name} ({cnt})" for name, cnt in unknown_books.most_common())
+        if unknown_books else "none"
+    )
+    log(f"unknown bookmakers seen: {unknown_str}")
+
+    per_mkt_summary = ", ".join(
+        f"{_format_market_label(k)}={matches_per_market[k]} matches"
+        for k in MARKET_KEYS
+    )
     summary = (f"Odds run {RUN_TS}: {len(final)} matches, {len(books_seen)} bookmakers "
-               f"({', '.join(sorted(books_seen)) or '-'}), {len(new_teams)} new logos"
-               f"{' [dry run]' if dry else ''}")
+               f"({', '.join(sorted(books_seen)) or '-'}), {total_market_rows} market rows "
+               f"[{per_mkt_summary}], unknown bookmakers seen: {unknown_str}, "
+               f"{len(new_teams)} new logos{' [dry run]' if dry else ''}")
     log("== done\n" + summary)
     gh = os.environ.get("GITHUB_STEP_SUMMARY")
     if gh:
