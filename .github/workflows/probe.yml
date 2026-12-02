@@ -1,0 +1,50 @@
+name: Probe odds sources
+
+# Manual only: costs nothing until you press "Run workflow".
+on:
+  workflow_dispatch:
+    inputs:
+      sites:
+        description: "Sites to probe: all, or a comma list (surebetafrica,oddspedia,aiscore,betexplorer)"
+        default: "all"
+        required: false
+      force_browser:
+        description: "Run the stealth browser tier even if plain HTTP passes"
+        type: choice
+        options: ["true", "false"]
+        default: "true"
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Scrapling and browser dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install "scrapling[fetchers]"
+          scrapling install
+
+      - name: Run probe
+        env:
+          PROBE_SITES: ${{ inputs.sites }}
+          PROBE_FORCE_BROWSER: ${{ inputs.force_browser }}
+          PROBE_OUT: out/probe
+        run: python probe.py
+
+      - name: Upload probe results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: probe-results
+          path: out/probe/
+          retention-days: 14
