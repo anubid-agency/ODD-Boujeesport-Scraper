@@ -1,0 +1,52 @@
+# Save in the repo as: .github/workflows/odds.yml
+name: Scrape odds to D1
+
+on:
+  # Manual run from the Actions tab. First time: leave dry_run ticked (writes nothing).
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Dry run (scrape and print only, do not write to D1)"
+        type: boolean
+        default: true
+
+  # Scheduled runs are always live. Times are UTC (Kampala = UTC+3).
+  # Hourly from 05:00 to 21:00 UTC (08:00 to 00:00 Kampala), about 1,800 minutes a month.
+  # Public repo? You can use every 30 minutes instead: "*/30 5-21 * * *"
+  schedule:
+    - cron: "0 5-21 * * *"
+
+permissions:
+  contents: read
+
+# Never let two runs overlap.
+concurrency:
+  group: odds-scraper
+  cancel-in-progress: false
+
+jobs:
+  scrape:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Scrape odds
+        env:
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          D1_DATABASE_ID: ${{ secrets.D1_DATABASE_ID }}
+          CLOUDINARY_URL: ${{ secrets.CLOUDINARY_URL }}
+          DRY_RUN: ${{ inputs.dry_run == true && '1' || '' }}
+        run: python scrape_odds.py
