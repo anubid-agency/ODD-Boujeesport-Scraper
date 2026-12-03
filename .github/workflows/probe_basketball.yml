@@ -1,0 +1,38 @@
+name: Probe basketball (Oddspedia)
+
+# Manual only. Read-only: no D1, no secrets.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe-bb:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Scrapling and browser dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install "scrapling[fetchers]"
+          scrapling install
+
+      - name: Run basketball probe
+        env:
+          PROBEBB_OUT: out/probe_bb
+        run: python probe_basketball.py
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: probe-bb-results
+          path: out/probe_bb/
+          retention-days: 14
