@@ -4,7 +4,8 @@ scrape_odds.py - SureBetAfrica -> Cloudflare D1 (database: odds-feed)
 
 What it does each run:
   1. Reads the Kenya, Nigeria and Ghana pages (plus the league pages they list)
-     to find football matches kicking off from now until the end of today (Kampala time).
+     to find football matches kicking off from now until the end of the configured
+     window (Kampala time).
   2. Opens each match page in every region and reads the 1X2 and secondary market tables.
   3. Keeps only the allowlisted bookmakers and ONE row per (match, bookmaker)
      (and per (match, bookmaker, market, line)). If two regions list the same
@@ -18,6 +19,10 @@ Environment variables (GitHub secrets):
   CLOUDINARY_URL                                -> team logo uploads
 Optional:
   DRY_RUN=1   scrape and print only, write nothing (also automatic if D1 secrets are missing)
+  WINDOW_DAYS=4 (default 4)
+  MAX_LEAGUE_PAGES=24 (default 24)
+  MAX_MATCHES=80 (default 80)
+  MAX_RUN_SECONDS=1500 (default 1500)
 """
 from collections import Counter
 import io
@@ -36,8 +41,10 @@ REGIONS = ["kenya", "nigeria", "ghana"]
 REGION_PRIORITY = {r: i for i, r in enumerate(REGIONS)}
 
 EAT = timedelta(hours=3)          # Kampala = UTC+3
-MAX_LEAGUE_PAGES = 12             # extra league pages to read per run
-MAX_MATCHES = 30                  # matches to scrape per run
+WINDOW_DAYS = int(os.environ.get("WINDOW_DAYS", "4"))
+MAX_LEAGUE_PAGES = int(os.environ.get("MAX_LEAGUE_PAGES", "24"))  # extra league pages to read per run
+MAX_MATCHES = int(os.environ.get("MAX_MATCHES", "80"))            # matches to scrape per run
+MAX_RUN_SECONDS = int(os.environ.get("MAX_RUN_SECONDS", "1500"))  # max runtime before stopping match loop
 MAX_LOGO_UPLOADS = 60             # new team logos per run
 SLEEP_S = 0.8                     # pause between requests to SureBetAfrica
 TIMEOUT_S = 30
@@ -74,8 +81,8 @@ def log(*args):
 NOW = datetime.now(timezone.utc)
 RUN_TS = NOW.strftime("%Y-%m-%dT%H:%M:%SZ")
 _eat_now = NOW + EAT
-END_TODAY = (datetime(_eat_now.year, _eat_now.month, _eat_now.day, tzinfo=timezone.utc)
-             + timedelta(days=1) - EAT)
+END_WINDOW = (datetime(_eat_now.year, _eat_now.month, _eat_now.day, tzinfo=timezone.utc)
+              + timedelta(days=WINDOW_DAYS + 1, seconds=-1) - EAT)
 
 
 def norm_utc(value):
@@ -87,7 +94,7 @@ def in_window(kickoff):
     if not kickoff:
         return True  # unknown for now, re-checked once the match page is read
     k = datetime.strptime(kickoff, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
-    return NOW < k <= END_TODAY
+    return NOW < k <= END_WINDOW
 
 
 # ------------------------------------------------------------------ http
@@ -526,7 +533,9 @@ class D1:
 # ------------------------------------------------------------------ main steps
 def discover():
     matches, region_ok = {}, 0
-    league_targets = []
+    primary_by_league = {}
+    extra_targets = []
+    seen_targets = set()
     for region in REGIONS:
         page, status = http_get(f"{BASE}/{region}")
         time.sleep(SLEEP_S)
@@ -538,9 +547,15 @@ def discover():
         log(f"   region {region}: {len(cards)} cards")
         merge_cards(matches, cards)
         for c in cards.values():
-            key = (region, c["league_slug"])
-            if in_window(c["kickoff"]) and key not in league_targets:
-                league_targets.append(key)
+            slug = c["league_slug"]
+            key = (region, slug)
+            if in_window(c["kickoff"]) and key not in seen_targets:
+                seen_targets.add(key)
+                if slug not in primary_by_league:
+                    primary_by_league[slug] = key
+                else:
+                    extra_targets.append(key)
+    league_targets = list(primary_by_league.values()) + extra_targets
     for region, league in league_targets[:MAX_LEAGUE_PAGES]:
         page, status = http_get(f"{BASE}/{region}/leagues/{league}")
         time.sleep(SLEEP_S)
@@ -550,9 +565,11 @@ def discover():
         cards = parse_cards(page_html(page))
         merge_cards(matches, cards)
         log(f"   league {region}/{league}: {len(cards)} cards")
-    todays = [m for m in matches.values() if in_window(m["kickoff"])]
-    todays.sort(key=lambda m: (m["kickoff"] is None, m["kickoff"] or "", m["id"]))
-    return todays[:MAX_MATCHES], region_ok
+    in_win = [m for m in matches.values() if in_window(m["kickoff"])]
+    in_win.sort(key=lambda m: (m["kickoff"] is None, m["kickoff"] or "", m["id"]))
+    if len(in_win) > MAX_MATCHES:
+        log(f"capped: {len(in_win)} found in window, {MAX_MATCHES} scraped")
+    return in_win[:MAX_MATCHES], region_ok
 
 
 def scrape_match(m, unknown_books=None):
@@ -722,10 +739,12 @@ def _format_market_label(mkt_key):
 
 
 def main():
+    start_time = time.monotonic()
     need = ("CF_API_TOKEN", "CF_ACCOUNT_ID", "D1_DATABASE_ID")
     dry = os.environ.get("DRY_RUN") == "1" or not all(os.environ.get(k) for k in need)
     d1 = None if dry else D1(os.environ["CF_ACCOUNT_ID"], os.environ["D1_DATABASE_ID"], os.environ["CF_API_TOKEN"])
-    log(f"== scrape_odds {RUN_TS} | window: now -> {END_TODAY.strftime('%Y-%m-%dT%H:%M:%SZ')} | "
+    end_window_iso = END_WINDOW.strftime("%Y-%m-%dT%H:%M:%SZ")
+    log(f"== scrape_odds {RUN_TS} | window: now -> {end_window_iso} | "
         f"{'DRY RUN (nothing is written)' if dry else 'LIVE'}")
 
     log("== discover")
@@ -743,6 +762,9 @@ def main():
     sample_rows = {k: [] for k in MARKET_KEYS}
 
     for m in found:
+        if time.monotonic() - start_time >= MAX_RUN_SECONDS:
+            log(f"time limit reached, {len(final)} of {len(found)} matches scraped")
+            break
         pages_ok = scrape_match(m, unknown_books=unknown_books)
         if not in_window(m["kickoff"]):
             continue
@@ -802,7 +824,8 @@ def main():
         f"{_format_market_label(k)}={matches_per_market[k]} matches"
         for k in MARKET_KEYS
     )
-    summary = (f"Odds run {RUN_TS}: {len(final)} matches, {len(books_seen)} bookmakers "
+    summary = (f"Odds run {RUN_TS} (window: now -> {end_window_iso}): "
+               f"{len(found)} found, {len(final)} scraped, {len(books_seen)} bookmakers "
                f"({', '.join(sorted(books_seen)) or '-'}), {total_market_rows} market rows "
                f"[{per_mkt_summary}], unknown bookmakers seen: {unknown_str}, "
                f"{len(new_teams)} new logos{' [dry run]' if dry else ''}")
