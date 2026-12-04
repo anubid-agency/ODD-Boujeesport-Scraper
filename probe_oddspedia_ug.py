@@ -1,510 +1,529 @@
-#!/usr/bin/env python3
-"""
-probe_oddspedia_ug.py - Probe Oddspedia (UG) odds for basketball and football.
-
-Environment variables (optional):
-  SPORTS        basketball | football | both   (default: both)
-  GEO           region/geo code              (default: UG)
-  BB_MATCHES    comma-separated matchKeys or match_key:slug pairs
-  FB_MATCHES    comma-separated matchKeys or match_key:slug pairs
-  BB_GROUPS     comma-separated oddGroupIds for basketball (default: 2,3,4)
-  FB_GROUPS     comma-separated oddGroupIds for football   (default: 1,2,3,4)
-  OUT_DIR       output directory             (default: out/probe_bb)
-  SLEEP_S       delay between requests       (default: 0.6)
-  TIMEOUT_S     request timeout in seconds   (default: 30)
-"""
-from collections import Counter, defaultdict
+import datetime as dt
 import json
 import os
 import re
 import sys
-import time
-from datetime import datetime, timezone
+import urllib.error
+import urllib.parse
+import urllib.request
+from typing import Any, Dict, List, Optional, Set, Tuple
 
-BASE_API = "https://oddspedia.com/api/v1/getMatchOdds"
-BASE_SITE = "https://oddspedia.com"
-
-SPORTS_ENV = (os.environ.get("SPORTS", "both") or "both").strip().lower()
-GEO = (os.environ.get("GEO", "UG") or "UG").strip().upper()
-OUT_DIR = os.environ.get("OUT_DIR", "out/probe_bb").strip()
-SLEEP_S = float(os.environ.get("SLEEP_S", "0.6"))
-TIMEOUT_S = int(os.environ.get("TIMEOUT_S", "30"))
-
-DEFAULT_BB_GROUPS = [2, 3, 4]
-DEFAULT_FB_GROUPS = [1, 2, 3, 4]
-
-CHALLENGE_MARKERS = (
-    "checking your browser before accessing",
-    "cf-browser-verification",
-    "challenge-platform",
-    "attention required! | cloudflare",
-    "just a moment...",
-)
+ODDSPEDIA_API_BASE = "https://oddspedia.com/api/v1"
+ODDSPEDIA_WEB_BASE = "https://oddspedia.com"
 
 
-def log(*args):
-    print(*args, flush=True)
+def parse_bool_env(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
 
 
-def now_iso():
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+def parse_int_env(name: str, default: int) -> int:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return int(raw.strip())
+    except ValueError:
+        return default
 
 
-def parse_int_list(raw, fallback):
-    parts = [p.strip() for p in (raw or "").split(",") if p.strip()]
-    out = []
+def parse_csv_env(name: str, default: List[str]) -> List[str]:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return list(default)
+    return [item.strip() for item in raw.split(",") if item.strip()]
+
+
+def parse_sports_env() -> List[str]:
+    raw = (os.getenv("SPORTS") or "both").strip().lower()
+    if raw in {"both", "all", "football,basketball", "basketball,football"}:
+        return ["football", "basketball"]
+    parts = [p.strip() for p in raw.split(",") if p.strip()]
+    out: List[str] = []
     for p in parts:
-        try:
-            out.append(int(p))
-        except ValueError:
-            continue
-    return out if out else list(fallback)
+        if p in {"fb", "soccer", "football"} and "football" not in out:
+            out.append("football")
+        elif p in {"bb", "nba", "hoops", "basketball"} and "basketball" not in out:
+            out.append("basketball")
+    return out or ["football", "basketball"]
 
 
-def parse_match_specs(raw, sport):
-    """
-    Accepts entries like '275944' or '275944:/basketball/nba/team-a-team-b-275944'.
-    """
-    specs = []
-    for entry in (raw or "").split(","):
-        item = entry.strip()
-        if not item:
-            continue
-        if ":" in item and not item.startswith("http"):
-            mk, path = item.split(":", 1)
-            mk = mk.strip()
-            path = path.strip()
-            if not path.startswith("/"):
-                path = f"/{sport}/{path}" if not path.startswith(f"/{sport}/") else path
-            specs.append({"sport": sport, "match_key": mk, "url": BASE_SITE + path})
-        else:
-            specs.append({"sport": sport, "match_key": item, "url": f"{BASE_SITE}/{sport}/"})
-    return specs
-
-
-def active_sports():
-    if SPORTS_ENV in ("all", "both", ""):
-        return ["basketball", "football"]
-    if SPORTS_ENV in ("bb", "basketball", "nba"):
-        return ["basketball"]
-    if SPORTS_ENV in ("fb", "football", "soccer"):
-        return ["football"]
-    return [s.strip() for s in SPORTS_ENV.split(",") if s.strip() in ("basketball", "football")]
-
-
-def to_text(value):
-    if value is None:
-        return ""
-    if isinstance(value, (bytes, bytearray)):
-        return bytes(value).decode("utf-8", "replace")
-    return str(value)
-
-
-def response_text(page):
-    if page is None:
-        return ""
-    html_val = getattr(page, "html_content", None)
-    if html_val:
-        return to_text(html_val)
-    return to_text(getattr(page, "body", b""))
-
-
-def looks_challenged(status, text):
-    if status in (403, 429, 503):
-        return True
-    low = (text or "").lower()
-    return any(marker in low for marker in CHALLENGE_MARKERS)
-
-
-class OddspediaClient:
-    def __init__(self, timeout=30):
-        self.timeout = timeout
-        self._stealth = None
-        self._stealth_entered = False
-
-    def _ensure_stealth(self):
-        if self._stealth is None:
-            from scrapling.fetchers import StealthySession
-            self._stealth = StealthySession(headless=True, solve_cloudflare=True)
-        if not self._stealth_entered:
-            self._stealth.__enter__()
-            self._stealth_entered = True
-        return self._stealth
-
-    def close(self):
-        if self._stealth is not None and self._stealth_entered:
-            try:
-                self._stealth.__exit__(None, None, None)
-            except Exception:
-                pass
-            self._stealth_entered = False
-
-    def get_json(self, url, referer=BASE_SITE + "/"):
-        from scrapling.fetchers import Fetcher
-
-        headers = {
-            "Accept": "application/json, text/plain, */*",
-            "Referer": referer,
-            "Origin": BASE_SITE,
-        }
-        try:
-            page = Fetcher.get(
-                url,
-                headers=headers,
-                stealthy_headers=True,
-                impersonate="chrome",
-                timeout=self.timeout,
-            )
-            status = getattr(page, "status", None)
-            raw = response_text(page)
-            if status == 200 and not looks_challenged(status, raw):
-                parsed = self._try_json(raw)
-                if parsed is not None:
-                    return parsed, "fast_http", status
-        except Exception as exc:
-            log(f"   fast_http error for {url}: {type(exc).__name__}: {exc}")
-
-        try:
-            session = self._ensure_stealth()
-            page = session.fetch(url)
-            status = getattr(page, "status", None)
-            raw = response_text(page)
-            parsed = self._try_json(raw)
-            if parsed is not None:
-                return parsed, "stealthy_session", status
-            return {"raw_text": raw[:2000], "status": status}, "stealthy_session_non_json", status
-        except Exception as exc:
-            log(f"   stealthy_session error for {url}: {type(exc).__name__}: {exc}")
-            return None, "failed", None
-
-    @staticmethod
-    def _try_json(raw):
-        if not raw or not raw.strip():
-            return None
-        try:
-            return json.loads(raw)
-        except Exception:
-            m = re.search(r"(\{.*\})", raw, re.S)
-            if m:
-                try:
-                    return json.loads(m.group(1))
-                except Exception:
-                    return None
-            return None
-
-
-def _num_or_none(val):
-    if val is None or isinstance(val, bool):
-        return None
-    if isinstance(val, (int, float)):
-        return float(val)
-    s = str(val).strip()
+def parse_match_spec(spec: str, fallback_sport: str) -> Optional[Dict[str, Any]]:
+    s = (spec or "").strip()
     if not s:
         return None
-    m = re.search(r"-?\d+(?:\.\d+)?", s)
-    if not m:
+    sport = fallback_sport
+    if s.startswith("http://") or s.startswith("https://"):
+        parsed = urllib.parse.urlparse(s)
+        path_parts = [p for p in parsed.path.split("/") if p]
+        if "basketball" in path_parts:
+            sport = "basketball"
+        elif "football" in path_parts:
+            sport = "football"
+        tail = path_parts[-1] if path_parts else ""
+        m = re.search(r"(\d+)$", tail)
+        match_key = m.group(1) if m else tail
+        return {
+            "match_key": str(match_key),
+            "sport": sport,
+            "url": s,
+        }
+    if ":" in s:
+        left, right = s.split(":", 1)
+        m_key = left.strip()
+        slug_or_url = right.strip()
+        if "/basketball/" in slug_or_url or slug_or_url.startswith("basketball"):
+            sport = "basketball"
+        elif "/football/" in slug_or_url or slug_or_url.startswith("football"):
+            sport = "football"
+        full_url = (
+            slug_or_url
+            if slug_or_url.startswith("http")
+            else f"{ODDSPEDIA_WEB_BASE}/{slug_or_url.lstrip('/')}"
+        )
+        return {
+            "match_key": m_key,
+            "sport": sport,
+            "url": full_url,
+        }
+    return {
+        "match_key": s,
+        "sport": sport,
+        "url": "",
+    }
+
+
+def parse_iso_to_epoch(value: Any) -> Optional[float]:
+    if value is None:
+        return None
+    if isinstance(value, (int, float)):
+        num = float(value)
+        if num > 1e12:
+            num /= 1000.0
+        return num
+    text = str(value).strip()
+    if not text:
         return None
     try:
-        return float(m.group(0))
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        return dt.datetime.fromisoformat(text).timestamp()
     except ValueError:
         return None
 
 
-def _extract_bookmaker(item):
-    for key in ("bookie_name", "bookmaker_name", "bookmakerName", "bookieName", "bookie", "bookmaker"):
-        val = item.get(key)
-        if isinstance(val, str) and val.strip():
-            return val.strip()
-        if isinstance(val, dict):
-            for sub in ("name", "slug", "title"):
-                if isinstance(val.get(sub), str) and val.get(sub).strip():
-                    return val.get(sub).strip()
-    for key in ("bookieSlug", "bookie_slug", "bookmakerSlug", "bookmaker_slug"):
-        val = item.get(key)
-        if isinstance(val, str) and val.strip():
-            return val.strip()
-    return None
-
-
-def _extract_prices_and_handicap(item):
-    o1 = _num_or_none(
-        item.get("o1") if item.get("o1") is not None else
-        item.get("odd1") if item.get("odd1") is not None else
-        item.get("home") if item.get("home") is not None else
-        item.get("odds")
+def format_iso_utc(epoch_sec: float) -> str:
+    return (
+        dt.datetime.fromtimestamp(epoch_sec, tz=dt.timezone.utc)
+        .replace(microsecond=0)
+        .isoformat()
+        .replace("+00:00", "Z")
     )
-    o2 = _num_or_none(
-        item.get("o2") if item.get("o2") is not None else
-        item.get("odd2") if item.get("odd2") is not None else
-        item.get("away")
+
+
+def build_headers(geo: str, cookie: str, user_agent: str) -> Dict[str, str]:
+    headers = {
+        "User-Agent": user_agent,
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Referer": f"{ODDSPEDIA_WEB_BASE}/",
+        "X-Geo": geo,
+        "X-Country": geo,
+    }
+    if cookie:
+        headers["Cookie"] = cookie
+    return headers
+
+
+def http_get_json(url: str, headers: Dict[str, str], timeout: int = 20) -> Optional[Any]:
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace").strip()
+            if not raw:
+                return None
+            return json.loads(raw)
+    except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, ValueError):
+        return None
+
+
+def http_get_text(url: str, headers: Dict[str, str], timeout: int = 20) -> str:
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.read().decode("utf-8", errors="replace")
+    except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError):
+        return ""
+
+
+def extract_match_keys_from_html(html: str, sport: str) -> List[Dict[str, Any]]:
+    found: List[Dict[str, Any]] = []
+    seen: Set[str] = set()
+    pattern = re.compile(
+        rf'href=["\'](https?://oddspedia\.com/{re.escape(sport)}/[^"\']*?-(\d+))["\']',
+        re.IGNORECASE,
     )
-    o3 = _num_or_none(
-        item.get("o3") if item.get("o3") is not None else
-        item.get("odd3") if item.get("odd3") is not None else
-        item.get("draw")
+    for match in pattern.finditer(html):
+        url = match.group(1)
+        m_key = match.group(2)
+        if m_key not in seen:
+            seen.add(m_key)
+            found.append({"match_key": m_key, "sport": sport, "url": url})
+    return found
+
+
+def walk_for_matches(obj: Any, sport: str, min_ts: float, max_ts: float, out: List[Dict[str, Any]], seen: Set[str]) -> None:
+    if isinstance(obj, dict):
+        mk = obj.get("matchKey") or obj.get("match_key") or obj.get("id")
+        home = obj.get("homeTeam") or obj.get("home_team") or obj.get("home") or obj.get("ht")
+        away = obj.get("awayTeam") or obj.get("away_team") or obj.get("away") or obj.get("at")
+        start_raw = (
+            obj.get("startDate")
+            or obj.get("start_date")
+            or obj.get("kickoff")
+            or obj.get("matchDate")
+            or obj.get("date")
+            or obj.get("timestamp")
+        )
+        ts = parse_iso_to_epoch(start_raw)
+        if mk and isinstance(home, str) and isinstance(away, str) and home.strip() and away.strip():
+            key_str = str(mk).strip()
+            if key_str.isdigit() and key_str not in seen:
+                in_window = True if ts is None else (min_ts <= ts <= max_ts)
+                if in_window:
+                    seen.add(key_str)
+                    league_obj = obj.get("league") or obj.get("tournament") or {}
+                    league_name = (
+                        league_obj.get("name")
+                        if isinstance(league_obj, dict)
+                        else str(obj.get("leagueName") or obj.get("league") or "")
+                    )
+                    home_logo = (
+                        obj.get("homeLogo")
+                        or obj.get("home_logo")
+                        or (home.get("logo") if isinstance(home, dict) else None)
+                    )
+                    away_logo = (
+                        obj.get("awayLogo")
+                        or obj.get("away_logo")
+                        or (away.get("logo") if isinstance(away, dict) else None)
+                    )
+                    out.append(
+                        {
+                            "match_key": key_str,
+                            "sport": sport,
+                            "home": home.strip(),
+                            "away": away.strip(),
+                            "league": league_name.strip(),
+                            "kickoff": format_iso_utc(ts) if ts is not None else "",
+                            "home_logo": home_logo or "",
+                            "away_logo": away_logo or "",
+                            "url": str(obj.get("url") or obj.get("link") or ""),
+                        }
+                    )
+        for v in obj.values():
+            walk_for_matches(v, sport, min_ts, max_ts, out, seen)
+    elif isinstance(obj, list):
+        for item in obj:
+            walk_for_matches(item, sport, min_ts, max_ts, out, seen)
+
+
+def discover_matches_for_sport(
+    sport: str,
+    geo: str,
+    days_ahead: int,
+    max_matches: int,
+    headers: Dict[str, str],
+) -> List[Dict[str, Any]]:
+    now = dt.datetime.now(tz=dt.timezone.utc)
+    min_ts = (now - dt.timedelta(minutes=30)).timestamp()
+    max_ts = (now + dt.timedelta(days=max(1, days_ahead))).timestamp()
+
+    discovered: List[Dict[str, Any]] = []
+    seen_keys: Set[str] = set()
+
+    for offset in range(max(1, days_ahead + 1)):
+        day_str = (now + dt.timedelta(days=offset)).strftime("%Y-%m-%d")
+        api_candidates = [
+            f"{ODDSPEDIA_API_BASE}/matches?sport={urllib.parse.quote(sport)}&geo={urllib.parse.quote(geo)}&date={day_str}",
+            f"{ODDSPEDIA_API_BASE}/matches?sport={urllib.parse.quote(sport)}&date={day_str}",
+            f"{ODDSPEDIA_API_BASE}/events?sport={urllib.parse.quote(sport)}&geo={urllib.parse.quote(geo)}&date={day_str}",
+        ]
+        for api_url in api_candidates:
+            data = http_get_json(api_url, headers)
+            if data is not None:
+                walk_for_matches(data, sport, min_ts, max_ts, discovered, seen_keys)
+            if len(discovered) >= max_matches:
+                return discovered[:max_matches]
+
+    web_paths = [
+        f"{ODDSPEDIA_WEB_BASE}/{sport}/odds",
+        f"{ODDSPEDIA_WEB_BASE}/{sport}",
+    ]
+    for page_url in web_paths:
+        html = http_get_text(page_url, headers)
+        if html:
+            for item in extract_match_keys_from_html(html, sport):
+                if item["match_key"] not in seen_keys:
+                    seen_keys.add(item["match_key"])
+                    discovered.append(item)
+                    if len(discovered) >= max_matches:
+                        return discovered[:max_matches]
+
+    return discovered[:max_matches]
+
+
+def to_float_or_none(val: Any) -> Optional[float]:
+    if val is None or val == "":
+        return None
+    try:
+        f = float(val)
+        return f if f > 1.0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def parse_match_odds_payload(
+    payload: Any,
+    seed: Dict[str, Any],
+    geo: str,
+) -> List[Dict[str, Any]]:
+    rows: List[Dict[str, Any]] = []
+    if not isinstance(payload, dict):
+        return rows
+
+    data_root = payload.get("data") if isinstance(payload.get("data"), dict) else payload
+    match_info = data_root.get("match") if isinstance(data_root.get("match"), dict) else data_root
+
+    home = (
+        seed.get("home")
+        or match_info.get("homeTeam")
+        or match_info.get("home_team")
+        or match_info.get("home")
+        or ""
     )
-    if o1 is None:
-        raw_odd = item.get("odd") if item.get("odd") is not None else item.get("price")
-        if isinstance(raw_odd, (list, tuple)):
-            if len(raw_odd) >= 1:
-                o1 = _num_or_none(raw_odd[0])
-            if len(raw_odd) >= 2:
-                o2 = _num_or_none(raw_odd[1])
-            if len(raw_odd) >= 3:
-                o3 = _num_or_none(raw_odd[2])
-        else:
-            o1 = _num_or_none(raw_odd)
-
-    handicap = _num_or_none(
-        item.get("handicap") if item.get("handicap") is not None else
-        item.get("h") if item.get("h") is not None else
-        item.get("line")
+    away = (
+        seed.get("away")
+        or match_info.get("awayTeam")
+        or match_info.get("away_team")
+        or match_info.get("away")
+        or ""
     )
-    return o1, o2, o3, handicap
-
-
-def walk_for_odds(node, context, rows, path=""):
-    """
-    Fallback walker when a group does not expose standard prematch -> periods -> odds.
-    Preserves parent market/period context instead of dropping it.
-    """
-    if isinstance(node, dict):
-        next_ctx = dict(context)
-        if "market_id" in node or "marketId" in node:
-            next_ctx["market_id"] = node.get("market_id") if node.get("market_id") is not None else node.get("marketId")
-        if "market_name" in node or "marketName" in node:
-            next_ctx["market_name"] = node.get("market_name") or node.get("marketName")
-        if "ot_id" in node or "otId" in node:
-            next_ctx["ot_id"] = node.get("ot_id") if node.get("ot_id") is not None else node.get("otId")
-        if "period_name" in node or "periodName" in node:
-            next_ctx["period_name"] = node.get("period_name") or node.get("periodName")
-
-        bookie = _extract_bookmaker(node)
-        o1, o2, o3, handicap = _extract_prices_and_handicap(node)
-        if bookie and (o1 is not None or o2 is not None or o3 is not None):
-            rows.append({
-                "market_id": next_ctx.get("market_id"),
-                "market_name": next_ctx.get("market_name"),
-                "ot_id": next_ctx.get("ot_id"),
-                "period_name": next_ctx.get("period_name"),
-                "bookmaker": bookie,
-                "o1": o1,
-                "o2": o2,
-                "o3": o3,
-                "handicap": handicap if handicap is not None else 0.0,
-                "extraction_mode": "fallback_walk",
-                "path": path,
-            })
-
-        for k, v in node.items():
-            walk_for_odds(v, next_ctx, rows, f"{path}.{k}" if path else str(k))
-    elif isinstance(node, list):
-        for idx, item in enumerate(node):
-            walk_for_odds(item, context, rows, f"{path}[{idx}]")
-
-
-def extract_group_rows(payload, sport, match_key, odd_group_id, geo, fetched_at):
-    """
-    Walks data -> prematch -> periods -> odds directly first.
-    Falls back to walk_for_odds only if prematch is absent or yields zero rows.
-    """
-    data = payload.get("data") if isinstance(payload, dict) and isinstance(payload.get("data"), dict) else (
-        payload if isinstance(payload, dict) else {}
+    league_obj = match_info.get("league") or match_info.get("tournament") or {}
+    league = (
+        seed.get("league")
+        or (league_obj.get("name") if isinstance(league_obj, dict) else "")
+        or str(match_info.get("leagueName") or "")
     )
-    prematch_list = data.get("prematch")
-    extracted = []
+    kickoff_raw = (
+        seed.get("kickoff")
+        or match_info.get("startDate")
+        or match_info.get("start_date")
+        or match_info.get("kickoff")
+        or ""
+    )
+    ts = parse_iso_to_epoch(kickoff_raw)
+    kickoff = format_iso_utc(ts) if ts is not None else str(kickoff_raw or "")
 
-    if isinstance(prematch_list, list) and prematch_list:
-        for m_idx, mkt_obj in enumerate(prematch_list):
-            if not isinstance(mkt_obj, dict):
+    home_logo = (
+        seed.get("home_logo")
+        or match_info.get("homeLogo")
+        or match_info.get("home_logo")
+        or ""
+    )
+    away_logo = (
+        seed.get("away_logo")
+        or match_info.get("awayLogo")
+        or match_info.get("away_logo")
+        or ""
+    )
+
+    bookmakers_map: Dict[str, Dict[str, Any]] = {}
+    odds_list = data_root.get("odds") or data_root.get("bookmakers") or []
+    if isinstance(odds_list, list):
+        for entry in odds_list:
+            if not isinstance(entry, dict):
                 continue
-            market_id = mkt_obj.get("id") if mkt_obj.get("id") is not None else mkt_obj.get("market_id")
-            market_name = mkt_obj.get("name") or mkt_obj.get("market_name") or ""
-            periods = mkt_obj.get("periods")
-            if not isinstance(periods, list):
+            bk_name = (
+                entry.get("bookmaker")
+                or entry.get("bookmakerName")
+                or entry.get("name")
+                or entry.get("bk")
+                or ""
+            )
+            bk_clean = str(bk_name).strip()
+            if not bk_clean:
                 continue
+            rec = bookmakers_map.setdefault(
+                bk_clean,
+                {
+                    "bookmaker": bk_clean,
+                    "h": None,
+                    "d": None,
+                    "a": None,
+                    "markets": {},
+                },
+            )
+            if "h" in entry or "home" in entry or "1" in entry:
+                val_h = to_float_or_none(entry.get("h") if entry.get("h") is not None else entry.get("home", entry.get("1")))
+                if val_h is not None:
+                    rec["h"] = val_h
+            if "d" in entry or "draw" in entry or "x" in entry:
+                val_d = to_float_or_none(entry.get("d") if entry.get("d") is not None else entry.get("draw", entry.get("x")))
+                if val_d is not None:
+                    rec["d"] = val_d
+            if "a" in entry or "away" in entry or "2" in entry:
+                val_a = to_float_or_none(entry.get("a") if entry.get("a") is not None else entry.get("away", entry.get("2")))
+                if val_a is not None:
+                    rec["a"] = val_a
 
-            for p_idx, period_obj in enumerate(periods):
-                if not isinstance(period_obj, dict):
-                    continue
-                ot_id = period_obj.get("ot_id") if period_obj.get("ot_id") is not None else period_obj.get("id")
-                period_name = period_obj.get("name") or period_obj.get("period_name") or ""
-                odds_list = period_obj.get("odds")
-                if not isinstance(odds_list, list):
-                    continue
-
-                for o_idx, odd_obj in enumerate(odds_list):
-                    if not isinstance(odd_obj, dict):
+            outcomes = entry.get("outcomes") or entry.get("markets")
+            if isinstance(outcomes, dict):
+                for m_key, m_val in outcomes.items():
+                    if isinstance(m_val, dict):
+                        rec["markets"][str(m_key)] = m_val
+            elif isinstance(outcomes, list):
+                for oc in outcomes:
+                    if not isinstance(oc, dict):
                         continue
-                    bookmaker = _extract_bookmaker(odd_obj)
-                    if not bookmaker:
+                    label = str(oc.get("label") or oc.get("name") or oc.get("outcome") or "").strip().lower()
+                    price = to_float_or_none(oc.get("odds") if oc.get("odds") is not None else oc.get("price"))
+                    if price is None:
                         continue
-                    o1, o2, o3, handicap = _extract_prices_and_handicap(odd_obj)
-                    if o1 is None and o2 is None and o3 is None:
-                        continue
+                    if label in {"1", "home", "h"}:
+                        rec["h"] = price
+                    elif label in {"x", "draw", "d"}:
+                        rec["d"] = price
+                    elif label in {"2", "away", "a"}:
+                        rec["a"] = price
 
-                    extracted.append({
-                        "sport": sport,
-                        "source": "oddspedia_ug",
-                        "geo": geo,
-                        "match_key": str(match_key),
-                        "odd_group_id": int(odd_group_id),
-                        "market_id": market_id,
-                        "market_name": market_name,
-                        "ot_id": ot_id,
-                        "period_name": period_name,
-                        "bookmaker": bookmaker,
-                        "o1": o1,
-                        "o2": o2,
-                        "o3": o3,
-                        "handicap": handicap if handicap is not None else 0.0,
-                        "extraction_mode": "prematch_periods_odds",
-                        "path": f"data.prematch[{m_idx}].periods[{p_idx}].odds[{o_idx}]",
-                        "fetched_at": fetched_at,
-                    })
-
-    if not extracted:
-        fallback_rows = []
-        walk_for_odds(data, {}, fallback_rows, "data")
-        for r in fallback_rows:
-            r.update({
-                "sport": sport,
+    for bk_name, rec in bookmakers_map.items():
+        if rec["h"] is None and rec["a"] is None and not rec["markets"]:
+            continue
+        rows.append(
+            {
+                "match_key": str(seed["match_key"]),
+                "sport": seed["sport"],
                 "source": "oddspedia_ug",
                 "geo": geo,
-                "match_key": str(match_key),
-                "odd_group_id": int(odd_group_id),
-                "fetched_at": fetched_at,
-            })
-        extracted = fallback_rows
+                "home": str(home).strip(),
+                "away": str(away).strip(),
+                "league": str(league).strip(),
+                "kickoff": kickoff,
+                "home_logo": home_logo or None,
+                "away_logo": away_logo or None,
+                "bookmaker": bk_name,
+                "h": rec["h"],
+                "d": rec["d"],
+                "a": rec["a"],
+                "markets": rec["markets"],
+            }
+        )
 
-    return extracted
+    return rows
 
 
-def build_odds_url(match_key, odd_group_id, geo):
-    return (
-        f"{BASE_API}?matchKey={match_key}"
-        f"&oddGroupId={odd_group_id}"
-        f"&geoCode={geo}"
-        f"&bookmakerGeoCode={geo}"
-    )
+def fetch_odds_for_match(
+    seed: Dict[str, Any],
+    geo: str,
+    groups: List[str],
+    headers: Dict[str, str],
+) -> List[Dict[str, Any]]:
+    mk = urllib.parse.quote(str(seed["match_key"]))
+    grp_param = urllib.parse.quote(",".join(groups)) if groups else ""
+    urls = [
+        f"{ODDSPEDIA_API_BASE}/matches/{mk}/odds?geo={urllib.parse.quote(geo)}"
+        + (f"&oddGroupIds={grp_param}" if grp_param else ""),
+        f"{ODDSPEDIA_API_BASE}/matchOdds?matchKey={mk}&geo={urllib.parse.quote(geo)}"
+        + (f"&oddGroupIds={grp_param}" if grp_param else ""),
+        f"{ODDSPEDIA_API_BASE}/matches/{mk}?geo={urllib.parse.quote(geo)}",
+    ]
+    for url in urls:
+        payload = http_get_json(url, headers)
+        rows = parse_match_odds_payload(payload, seed, geo)
+        if rows:
+            return rows
+    return []
 
 
-def main():
-    os.makedirs(OUT_DIR, exist_ok=True)
-    run_ts = now_iso()
-    sports_to_run = active_sports()
-    bb_groups = parse_int_list(os.environ.get("BB_GROUPS", ""), DEFAULT_BB_GROUPS)
-    fb_groups = parse_int_list(os.environ.get("FB_GROUPS", ""), DEFAULT_FB_GROUPS)
+def main() -> int:
+    sports = parse_sports_env()
+    geo = (os.getenv("GEO") or "UG").strip().upper() or "UG"
+    days_ahead = max(1, parse_int_env("DAYS_AHEAD", 4))
+    max_matches = max(1, parse_int_env("MAX_MATCHES", 40))
+    auto_discover = parse_bool_env("AUTO_DISCOVER", True)
+    dry_run = parse_bool_env("DRY_RUN", False)
+    cookie = (os.getenv("ODDSPEDIA_COOKIE") or "").strip()
+    user_agent = (
+        os.getenv("USER_AGENT")
+        or "Mozilla/5.0 (Linux; Android 14; TECNO CK7n) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/128.0.0.0 Mobile Safari/537.36"
+    ).strip()
 
-    bb_specs = parse_match_specs(os.environ.get("BB_MATCHES", ""), "basketball")
-    fb_specs = parse_match_specs(os.environ.get("FB_MATCHES", ""), "football")
+    fb_groups = parse_csv_env("FB_GROUPS", ["1", "2", "3", "4"])
+    bb_groups = parse_csv_env("BB_GROUPS", ["2", "3", "4"])
 
-    all_targets = []
-    if "basketball" in sports_to_run:
-        for spec in bb_specs:
-            for gid in bb_groups:
-                all_targets.append((spec, gid))
-    if "football" in sports_to_run:
-        for spec in fb_specs:
-            for gid in fb_groups:
-                all_targets.append((spec, gid))
+    explicit_fb = [
+        parsed
+        for item in parse_csv_env("FB_MATCHES", [])
+        if (parsed := parse_match_spec(item, "football")) is not None
+    ]
+    explicit_bb = [
+        parsed
+        for item in parse_csv_env("BB_MATCHES", [])
+        if (parsed := parse_match_spec(item, "basketball")) is not None
+    ]
 
-    log(f"== probe_oddspedia_ug {run_ts} | sports={sports_to_run} | geo={GEO} | targets={len(all_targets)}")
-    if not all_targets:
-        log("No match targets configured (set BB_MATCHES and/or FB_MATCHES). Writing empty probe report.")
-        empty_report = {
-            "run_at": run_ts,
-            "geo": GEO,
-            "sports": sports_to_run,
-            "targets_count": 0,
-            "rows_count": 0,
-            "rows": [],
-        }
-        with open(os.path.join(OUT_DIR, "probe_report.json"), "w", encoding="utf-8") as fh:
-            json.dump(empty_report, fh, indent=2)
-        return 0
+    headers = build_headers(geo, cookie, user_agent)
+    seeds_by_key: Dict[Tuple[str, str], Dict[str, Any]] = {}
 
-    client = OddspediaClient(timeout=TIMEOUT_S)
-    all_rows = []
-    by_bookmaker = defaultdict(list)
-    transport_counts = Counter()
-    mode_counts = Counter()
-    results_summary = []
+    for item in explicit_fb + explicit_bb:
+        if item["sport"] in sports:
+            seeds_by_key[(item["sport"], item["match_key"])] = item
 
-    try:
-        for spec, gid in all_targets:
-            url = build_odds_url(spec["match_key"], gid, GEO)
-            payload, transport, status = client.get_json(url, referer=spec["url"])
-            transport_counts[transport] += 1
+    if auto_discover:
+        for sp in sports:
+            discovered = discover_matches_for_sport(sp, geo, days_ahead, max_matches, headers)
+            for item in discovered:
+                key = (item["sport"], item["match_key"])
+                if key not in seeds_by_key:
+                    seeds_by_key[key] = item
+                else:
+                    for k, v in item.items():
+                        if v and not seeds_by_key[key].get(k):
+                            seeds_by_key[key][k] = v
 
-            if not isinstance(payload, dict):
-                log(f"   [{spec['sport']}] match={spec['match_key']} group={gid}: failed ({transport}, status={status})")
-                results_summary.append({
-                    "sport": spec["sport"],
-                    "match_key": spec["match_key"],
-                    "odd_group_id": gid,
-                    "transport": transport,
-                    "status": status,
-                    "rows": 0,
-                })
-                time.sleep(SLEEP_S)
-                continue
+    all_rows: List[Dict[str, Any]] = []
+    for (sp, mk), seed in seeds_by_key.items():
+        groups = bb_groups if sp == "basketball" else fb_groups
+        rows = fetch_odds_for_match(seed, geo, groups, headers)
+        all_rows.extend(rows)
 
-            rows = extract_group_rows(payload, spec["sport"], spec["match_key"], gid, GEO, run_ts)
-            for r in rows:
-                mode_counts[r.get("extraction_mode", "unknown")] += 1
-                by_bookmaker[r["bookmaker"]].append(r)
-            all_rows.extend(rows)
+    out_dir = (os.getenv("PROBE_OUT_DIR") or "out/probe_bb").strip()
+    os.makedirs(out_dir, exist_ok=True)
+    rows_path = os.path.join(out_dir, "oddspedia_ug_rows.json")
+    summary_path = os.path.join(out_dir, "oddspedia_ug_probe.json")
 
-            books_here = sorted({r["bookmaker"] for r in rows})
-            log(
-                f"   [{spec['sport']}] match={spec['match_key']} group={gid} "
-                f"via {transport} (status={status}): {len(rows)} rows across {len(books_here)} bookmakers"
-            )
-            results_summary.append({
-                "sport": spec["sport"],
-                "match_key": spec["match_key"],
-                "odd_group_id": gid,
-                "transport": transport,
-                "status": status,
-                "rows": len(rows),
-                "bookmakers": books_here,
-            })
-            time.sleep(SLEEP_S)
-    finally:
-        client.close()
+    with open(rows_path, "w", encoding="utf-8") as f:
+        json.dump(all_rows, f, indent=2)
 
-    parsed_dir = os.path.join(OUT_DIR, "parsed")
-    os.makedirs(parsed_dir, exist_ok=True)
-
-    rows_path = os.path.join(OUT_DIR, "oddspedia_ug_rows.json")
-    with open(rows_path, "w", encoding="utf-8") as fh:
-        json.dump(all_rows, fh, indent=2)
-
-    by_book_path = os.path.join(parsed_dir, f"by_bookmaker_{GEO}.json")
-    with open(by_book_path, "w", encoding="utf-8") as fh:
-        json.dump(dict(sorted(by_bookmaker.items())), fh, indent=2)
-
-    report = {
-        "run_at": run_ts,
-        "geo": GEO,
-        "sports": sports_to_run,
-        "targets_count": len(all_targets),
-        "rows_count": len(all_rows),
-        "bookmakers_count": len(by_bookmaker),
-        "bookmakers": sorted(by_bookmaker.keys()),
-        "transports": dict(transport_counts),
-        "extraction_modes": dict(mode_counts),
-        "targets": results_summary,
+    summary = {
+        "sports": sports,
+        "geo": geo,
+        "days_ahead": days_ahead,
+        "auto_discover": auto_discover,
+        "dry_run": dry_run,
+        "candidate_matches": len(seeds_by_key),
+        "rows_written": len(all_rows),
+        "basketball_rows": sum(1 for r in all_rows if r.get("sport") == "basketball"),
+        "football_rows": sum(1 for r in all_rows if r.get("sport") == "football"),
     }
-    report_path = os.path.join(OUT_DIR, "probe_report.json")
-    with open(report_path, "w", encoding="utf-8") as fh:
-        json.dump(report, fh, indent=2)
+    with open(summary_path, "w", encoding="utf-8") as f:
+        json.dump(summary, f, indent=2)
 
-    log(
-        f"== done: {len(all_rows)} rows, {len(by_bookmaker)} bookmakers, "
-        f"transports={dict(transport_counts)}, modes={dict(mode_counts)}"
-    )
+    print(json.dumps(summary))
     return 0
 
 
