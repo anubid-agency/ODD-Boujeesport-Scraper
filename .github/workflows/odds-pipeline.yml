@@ -1,44 +1,42 @@
-name: Odds Pipeline (Oddspedia UG + D1)
+name: run-pipeline
 
 on:
   workflow_dispatch:
     inputs:
       sports:
-        description: "Sports to run: both, basketball, or football"
-        required: true
+        description: "Sports to scrape (football, basketball, or both)"
+        required: false
         default: "both"
+        type: string
       geo:
-        description: "Geo code (default: UG)"
-        required: true
+        description: "Geo code"
+        required: false
         default: "UG"
+        type: string
+      days_ahead:
+        description: "Days ahead to discover upcoming matches"
+        required: false
+        default: "4"
+        type: string
       bb_matches:
-        description: "Comma-separated basketball matchKeys"
+        description: "Optional comma-separated basketball matchKeys or URLs"
         required: false
         default: ""
+        type: string
       fb_matches:
-        description: "Comma-separated football matchKeys"
+        description: "Optional comma-separated football matchKeys or URLs"
         required: false
         default: ""
-      bb_groups:
-        description: "Comma-separated basketball oddGroupIds"
-        required: false
-        default: "2,3,4"
-      fb_groups:
-        description: "Comma-separated football oddGroupIds"
-        required: false
-        default: "1,2,3,4"
+        type: string
       dry_run:
-        description: "Dry run flag (1 or 0)"
-        required: true
-        default: "1"
-
-permissions:
-  contents: read
+        description: "1 for dry run, 0 to write to D1"
+        required: false
+        default: "0"
+        type: string
 
 jobs:
-  run-pipeline:
+  pipeline:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -48,28 +46,22 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Install dependencies and Playwright browser
-        run: |
-          python -m pip install --upgrade pip
-          pip install requests lxml "scrapling[fetchers]"
-          scrapling install
-
       - name: Run Oddspedia UG probe
         env:
-          SPORTS: ${{ inputs.sports || vars.SPORTS || 'both' }}
-          GEO: ${{ inputs.geo || vars.GEO || 'UG' }}
-          BB_MATCHES: ${{ inputs.bb_matches || vars.BB_MATCHES || '' }}
-          FB_MATCHES: ${{ inputs.fb_matches || vars.FB_MATCHES || '' }}
-          BB_GROUPS: ${{ inputs.bb_groups || vars.BB_GROUPS || '2,3,4' }}
-          FB_GROUPS: ${{ inputs.fb_groups || vars.FB_GROUPS || '1,2,3,4' }}
-          OUT_DIR: out/probe_bb
+          SPORTS: ${{ github.event.inputs.sports || 'both' }}
+          GEO: ${{ github.event.inputs.geo || 'UG' }}
+          DAYS_AHEAD: ${{ github.event.inputs.days_ahead || '4' }}
+          AUTO_DISCOVER: "1"
+          BB_MATCHES: ${{ github.event.inputs.bb_matches || '' }}
+          FB_MATCHES: ${{ github.event.inputs.fb_matches || '' }}
+          DRY_RUN: ${{ github.event.inputs.dry_run || '0' }}
+          ODDSPEDIA_COOKIE: ${{ secrets.ODDSPEDIA_COOKIE }}
         run: |
           python probe_oddspedia_ug.py
 
       - name: Write probe rows to Cloudflare D1
         env:
-          DRY_RUN: ${{ inputs.dry_run || vars.DRY_RUN || '1' }}
-          PROBE_JSON: out/probe_bb/oddspedia_ug_rows.json
+          DRY_RUN: ${{ github.event.inputs.dry_run || '0' }}
           CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
           CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
           D1_DATABASE_ID: ${{ secrets.D1_DATABASE_ID }}
@@ -81,5 +73,5 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: oddspedia-ug-probe-${{ github.run_id }}
-          path: out/probe_bb
-          if-no-files-found: warn
+          path: out/probe_bb/
+          if-no-files-found: ignore
