@@ -40,7 +40,7 @@ BASE = "https://oddspedia.com"
 BROWSER_TIMEOUT_MS = 120_000
 HTTP_TIMEOUT_S = 30
 MAX_BODY = 1_500_000
-MAX_REPORT = 16000
+MAX_REPORT = 35000
 SCROLL_STEPS = 10
 SCROLL_PX = 1400
 
@@ -57,7 +57,11 @@ OURS = {
 }
 MATCH_RE = re.compile(r"^/basketball/[a-z0-9-]+-\d{4,}/?$")
 TAB_WORDS = re.compile(
-    r"odds|offer|bookmaker|money|winner|moneyline|handicap|spread|total|over|compare|ft inc|1st half|2nd half",
+    r"odds|offer|bookmaker|money|winner|moneyline|handicap|spread|total|over|compare|ft inc|1st half|2nd half|1q|2q|3q|4q",
+    re.I
+)
+SKIP_TABS = re.compile(
+    r"^(en|scores|insights|tips|betting sites|promos|tools|sign in|home|basketball|usa|nba|ncaa|wnba|nba summer league)$",
     re.I
 )
 CONSENT = ["I Accept", "Accept all", "Accept", "I agree", "Agree", "Got it", "OK"]
@@ -241,9 +245,17 @@ def render_md():
                 )
                 L.append(f"      head: {u.get('head')}")
     L.append("")
-    L.append("## 2. Calls recorded (grouped by path; full URL of the biggest one)")
-    L.append("| path | page | status | n | max bytes | json | top keys | item keys | triggered by |")
-    L.append("|---|---|---|---|---|---|---|---|---|")
+    L.append("## 2. Replay with plain fast HTTP (including UG)")
+    for r in R["replay"] or ["not run"]:
+        L.append(f"- {r}")
+    L.append("")
+    L.append("## 3. Bookmaker feed guesses (plain HTTP)")
+    for r in R["feeds"] or ["not run"]:
+        L.append(f"- {r}")
+    L.append("")
+    L.append("## 4. Calls recorded (grouped by path)")
+    L.append("| path | page | status | n | max bytes | json | top keys | triggered by |")
+    L.append("|---|---|---|---|---|---|---|---|")
     agg = OrderedDict()
     for c in R["calls"]:
         k = (call_name(c["url"]), c["page"])
@@ -253,12 +265,12 @@ def render_md():
         a["by"].add(c.get("during", ""))
         if c["bytes"] >= a["best"]["bytes"]:
             a["best"] = c
-    for (name, page), a in list(agg.items())[:65]:
+    for (name, page), a in list(agg.items())[:50]:
         b = a["best"]
         L.append(
             f"| `{name}` | {page} | {','.join(str(s) for s in sorted(a['st']))} | {a['n']} | "
-            f"{b['bytes']} | {b['json']} | {b.get('keys')} | {b.get('item_keys')} | "
-            f"{', '.join(sorted(x for x in a['by'] if x))[:60]} |"
+            f"{b['bytes']} | {b['json']} | {b.get('keys')} | "
+            f"{', '.join(sorted(x for x in a['by'] if x))[:50]} |"
         )
     L.append("")
     L.append("### Full URLs of the biggest JSON calls")
@@ -270,23 +282,15 @@ def render_md():
         seen.add(call_name(c["url"]))
         L.append(f"- ({c['page']}, {c['bytes']} B) {c['url'][:400]}")
         L.append(f"    books={c.get('books')} | head: {c['head']}")
-        if len(seen) >= 15:
+        if len(seen) >= 12:
             break
     L.append("")
-    L.append("## 3. Scroll log (what each step loaded)")
-    for s in R["scroll"][-45:]:
+    L.append("## 5. Scroll log (what each step loaded)")
+    for s in R["scroll"][-30:]:
         L.append(f"- {s}")
     L.append("")
-    L.append("## 4. Replay with plain fast HTTP (including UG)")
-    for r in R["replay"] or ["not run"]:
-        L.append(f"- {r}")
-    L.append("")
-    L.append("## 5. Bookmaker feed guesses (plain HTTP)")
-    for r in R["feeds"] or ["not run"]:
-        L.append(f"- {r}")
-    L.append("")
     L.append("## 6. Steps and errors")
-    for s in R["steps"][-40:]:
+    for s in R["steps"][-30:]:
         L.append(f"- {s}")
     for e in R["errors"][-10:]:
         L.append(f"- ERROR {e}")
@@ -456,43 +460,79 @@ def inspect_match_html(page):
     return {"bytes": len(html), "books": raw_books, "odds_hits": odds_hits}
 
 
+def safe_click_label(page, label):
+    """Click a visible matching tab/button with a JS click fallback to avoid overlay timeouts."""
+    clicked_via = page.evaluate(
+        """(target) => {
+            const norm = s => (s || '').replace(/\\s+/g, ' ').trim();
+            const want = norm(target).toLowerCase();
+            const els = Array.from(document.querySelectorAll('button,[role=tab],a,div,span'));
+            for (const el of els) {
+                if (el.offsetParent === null) continue;
+                const r = el.getBoundingClientRect();
+                if (r.width <= 0 || r.height <= 0) continue;
+                if (norm(el.innerText).toLowerCase() === want) {
+                    el.scrollIntoView({block: 'center', inline: 'nearest'});
+                    el.click();
+                    return el.tagName.toLowerCase();
+                }
+            }
+            return null;
+        }""",
+        label,
+    )
+    if clicked_via:
+        return f"js:{clicked_via}"
+    loc = page.locator("button, [role='tab'], a").filter(has_text=re.compile(rf"^\s*{re.escape(label)}\s*$", re.I)).first
+    loc.click(timeout=2500, force=True)
+    return "locator:force"
+
+
 def click_compare_odds(page, rec, target_label, index_mode="first"):
-    """
-    Click a COMPARE ODDS control on the match page and record all calls fired.
-    index_mode: "first" (Moneyline) or "main_total" (near '226.5' / 'MAIN LINE' / second COMPARE ODDS).
-    """
     rec.during = f"compare:{target_label}"
     before = len(rec.items)
     entry = {"target": target_label, "ok": False, "calls": [], "books": []}
     try:
-        loc = page.locator("text=/compare\\s*odds/i")
-        cnt = loc.count()
-        if cnt == 0:
-            entry["err"] = "no COMPARE ODDS elements found"
-            return entry
-        chosen = loc.first
-        if index_mode == "main_total":
-            # Prefer a COMPARE ODDS near "226.5" or "MAIN LINE", else index 1 if available
-            picked_idx = None
-            try:
-                picked_idx = page.evaluate("""() => {
-                    const els = Array.from(document.querySelectorAll('button,a,div,span'));
-                    const cmp = els.filter(e => /compare\\s*odds/i.test((e.innerText || '').trim()) && e.offsetParent !== null);
-                    for (let i = 0; i < cmp.length; i++) {
-                        let p = cmp[i].parentElement;
-                        for (let d = 0; d < 6 && p; d++, p = p.parentElement) {
-                            const txt = p.innerText || '';
-                            if (/226\\.5|MAIN LINE/i.test(txt)) return i;
-                        }
+        idx = page.evaluate(
+            """(mode) => {
+                const els = Array.from(document.querySelectorAll('button,a,div,span'));
+                const cmp = els.filter(e => {
+                    if (e.offsetParent === null) return false;
+                    const t = (e.innerText || '').trim();
+                    const r = e.getBoundingClientRect();
+                    return /compare\\s*odds/i.test(t) && t.length < 28 && r.width > 0 && r.height > 0;
+                });
+                if (!cmp.length) return -1;
+                if (mode === 'first') return 0;
+                for (let i = 0; i < cmp.length; i++) {
+                    let p = cmp[i].parentElement;
+                    for (let d = 0; d < 6 && p; d++, p = p.parentElement) {
+                        if (/226\\.5|MAIN LINE|TOTAL POINTS/i.test(p.innerText || '')) return i;
                     }
-                    return cmp.length > 1 ? 1 : 0;
-                }""")
-            except Exception:
-                picked_idx = 1 if cnt > 1 else 0
-            chosen = loc.nth(int(picked_idx or 0))
-        chosen.scroll_into_view_if_needed(timeout=3000)
-        page.wait_for_timeout(400)
-        chosen.click(timeout=4000)
+                }
+                return cmp.length > 1 ? 1 : 0;
+            }""",
+            index_mode,
+        )
+        if idx is None or idx < 0:
+            entry["err"] = "no visible COMPARE ODDS control found"
+            return entry
+        page.evaluate(
+            """(i) => {
+                const els = Array.from(document.querySelectorAll('button,a,div,span'));
+                const cmp = els.filter(e => {
+                    if (e.offsetParent === null) return false;
+                    const t = (e.innerText || '').trim();
+                    const r = e.getBoundingClientRect();
+                    return /compare\\s*odds/i.test(t) && t.length < 28 && r.width > 0 && r.height > 0;
+                });
+                if (cmp[i]) {
+                    cmp[i].scrollIntoView({block: 'center', inline: 'nearest'});
+                    cmp[i].click();
+                }
+            }""",
+            int(idx),
+        )
         page.wait_for_timeout(3000)
         try:
             page.wait_for_load_state("networkidle", timeout=5000)
@@ -597,7 +637,6 @@ def part_b(session, state, path):
             m["html_check"] = inspect_match_html(page)
             shot(page, "B_match_default")
             books = set(scroll_steps(page, rec, "B"))
-            # Click COMPARE ODDS under Moneyline and under main Total Points (226.5)
             c1 = click_compare_odds(page, rec, "moneyline_1st", index_mode="first")
             books |= set(c1.get("books") or [])
             c2 = click_compare_odds(page, rec, "total_main_226_5", index_mode="main_total")
@@ -611,17 +650,17 @@ def part_b(session, state, path):
                 tabs = []
             uniq = list(OrderedDict.fromkeys(tabs))
             m["tabs_found"] = uniq[:60]
-            wanted = [t for t in uniq if TAB_WORDS.search(t)][:7]
+            wanted = [t for t in uniq if TAB_WORDS.search(t) and not SKIP_TABS.match(t.strip())][:8]
             for t in wanted:
                 if left() < 60:
                     break
                 rec.during = f"click {t}"
                 before = len(rec.items)
                 try:
-                    page.get_by_text(re.compile(rf"^\s*{re.escape(t)}\s*$")).first.click(timeout=3000)
-                    page.wait_for_timeout(3500)
+                    mode = safe_click_label(page, t)
+                    page.wait_for_timeout(3000)
                     try:
-                        page.wait_for_load_state("networkidle", timeout=5000)
+                        page.wait_for_load_state("networkidle", timeout=4000)
                     except Exception:
                         pass
                     text = page.inner_text("body")
@@ -629,7 +668,7 @@ def part_b(session, state, path):
                     books |= set(b)
                     new = rec.items[before:]
                     m["clicked"].append(
-                        f"{t}: new calls {[call_name(x['url']).split('/')[-1] for x in new][:5]}, bookmakers {b}"
+                        f"{t} ({mode}): new calls {[call_name(x['url']).split('/')[-1] for x in new][:5]}, bookmakers {b}"
                     )
                     shot(page, "B_tab_" + re.sub(r"[^A-Za-z0-9]+", "_", t)[:20])
                 except Exception as exc:
@@ -694,7 +733,6 @@ def part_c(state):
     for c in picked:
         if left() < 40:
             break
-        # 1) Direct replay
         try:
             t0 = time.time()
             r = http_get(c["url"], cookies, state.get("ua"), BASE + "/")
@@ -706,7 +744,6 @@ def part_c(state):
         except Exception as exc:
             REPORT["replay"].append(f"{call_name(c['url'])} [as-is]: {type(exc).__name__}: {exc}")
 
-        # 2) Replay forcing geoCode=UG & bookmakerGeoCode=UG
         forced = ug_url(c["url"])
         if forced != c["url"] and left() > 40:
             try:
@@ -723,7 +760,6 @@ def part_c(state):
             except Exception as exc:
                 REPORT["replay"].append(f"{call_name(c['url'])} [UG forced]: {type(exc).__name__}: {exc}")
 
-    # 3) Explicit UG / KE / NG sweep on detected geo params of top 2 candidates
     for c in picked[:2]:
         for key in geo_params(c["url"]):
             for val in ("UG", "KE", "NG"):
