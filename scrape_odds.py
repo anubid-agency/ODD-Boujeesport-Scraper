@@ -697,26 +697,35 @@ def write_to_d1(d1, final, new_teams):
             [m["id"], team_name(m, 0), team_name(m, 1), m["league"] or m["league_slug"].replace("-", " ").title(),
              m["kickoff"], m.get("home_logo"), m.get("away_logo"), RUN_TS]))
         for r in m["odds"]:
+            # EDIT 1+2: tag the row as surebetafrica, and never overwrite a row Oddspedia owns
             stmts.append((
-                "INSERT INTO odds (match_id, bookmaker, h, d, a, region, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(match_id, bookmaker) DO UPDATE SET "
+                "INSERT INTO odds (match_id, bookmaker, h, d, a, region, updated_at, source) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, 'surebetafrica') ON CONFLICT(match_id, bookmaker) DO UPDATE SET "
                 "h = excluded.h, d = excluded.d, a = excluded.a, region = excluded.region, "
-                "updated_at = excluded.updated_at",
+                "updated_at = excluded.updated_at "
+                "WHERE odds.source != 'oddspedia_ug'",
                 [m["id"], r["bookmaker"], r["h"], r["d"], r["a"], r["region"], RUN_TS]))
-        stmts.append(("DELETE FROM odds WHERE match_id = ? AND updated_at < ?", [m["id"], RUN_TS]))
+        # EDIT 3: only delete stale rows that belong to this scraper
+        stmts.append(("DELETE FROM odds WHERE match_id = ? AND updated_at < ? AND source = 'surebetafrica'",
+                      [m["id"], RUN_TS]))
 
         for (market, line), mkt_rows in m.get("markets", {}).items():
             for mr in mkt_rows:
+                # EDIT 1+2 (markets)
                 stmts.append((
-                    "INSERT INTO market_odds (match_id, bookmaker, market, line, p1, p2, p3, region, updated_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(match_id, bookmaker, market, line) DO UPDATE SET "
+                    "INSERT INTO market_odds (match_id, bookmaker, market, line, p1, p2, p3, region, updated_at, source) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'surebetafrica') "
+                    "ON CONFLICT(match_id, bookmaker, market, line) DO UPDATE SET "
                     "p1 = excluded.p1, p2 = excluded.p2, p3 = excluded.p3, "
-                    "region = excluded.region, updated_at = excluded.updated_at",
+                    "region = excluded.region, updated_at = excluded.updated_at "
+                    "WHERE market_odds.source != 'oddspedia_ug'",
                     [m["id"], mr["bookmaker"], market, line, mr["p1"], mr["p2"], mr["p3"], mr["region"], RUN_TS]))
 
         for market, line in sorted(m.get("markets_ok", set())):
+            # EDIT 3 (markets)
             stmts.append((
-                "DELETE FROM market_odds WHERE match_id = ? AND market = ? AND line = ? AND updated_at < ?",
+                "DELETE FROM market_odds WHERE match_id = ? AND market = ? AND line = ? AND updated_at < ? "
+                "AND source = 'surebetafrica'",
                 [m["id"], market, line, RUN_TS]))
     d1.batch(stmts)
 
