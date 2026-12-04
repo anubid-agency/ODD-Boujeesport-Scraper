@@ -1,0 +1,79 @@
+name: Probe Oddspedia UG (Basketball & Football)
+
+on:
+  workflow_dispatch:
+    inputs:
+      sports:
+        description: "Sports to probe: both, basketball, or football"
+        required: true
+        default: "both"
+      geo:
+        description: "Geo code (default: UG)"
+        required: true
+        default: "UG"
+      bb_matches:
+        description: "Comma-separated basketball matchKeys (e.g. 275944)"
+        required: false
+        default: ""
+      fb_matches:
+        description: "Comma-separated football matchKeys"
+        required: false
+        default: ""
+      bb_groups:
+        description: "Comma-separated basketball oddGroupIds"
+        required: false
+        default: "2,3,4"
+      fb_groups:
+        description: "Comma-separated football oddGroupIds"
+        required: false
+        default: "1,2,3,4"
+      dry_run:
+        description: "Dry run flag (1 or 0)"
+        required: true
+        default: "1"
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies and Playwright browser
+        run: |
+          python -m pip install --upgrade pip
+          pip install requests lxml "scrapling[fetchers]"
+          scrapling install
+
+      - name: Run Oddspedia UG probe
+        env:
+          SPORTS: ${{ inputs.sports || vars.SPORTS || 'both' }}
+          GEO: ${{ inputs.geo || vars.GEO || 'UG' }}
+          BB_MATCHES: ${{ inputs.bb_matches || vars.BB_MATCHES || '' }}
+          FB_MATCHES: ${{ inputs.fb_matches || vars.FB_MATCHES || '' }}
+          BB_GROUPS: ${{ inputs.bb_groups || vars.BB_GROUPS || '2,3,4' }}
+          FB_GROUPS: ${{ inputs.fb_groups || vars.FB_GROUPS || '1,2,3,4' }}
+          DRY_RUN: ${{ inputs.dry_run || vars.DRY_RUN || '1' }}
+          OUT_DIR: out/probe_bb
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          D1_DATABASE_ID: ${{ secrets.D1_DATABASE_ID }}
+        run: |
+          python probe_oddspedia_ug.py
+
+      - name: Upload probe artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: oddspedia-ug-probe-${{ github.run_id }}
+          path: out/probe_bb
+          if-no-files-found: warn
