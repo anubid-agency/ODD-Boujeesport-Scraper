@@ -1,37 +1,37 @@
 #!/usr/bin/env python3
 """
-fetch_ug_basketball_odds.py - Fetch basketball match odds across multiple
-bookmakers for Uganda (UG), automatically solving Cloudflare challenges
-via StealthySession when fast HTTP hits a challenge page.
-
-Environment variables:
-  ODDS_OUT          Output directory (default: out/ug_basketball)
-  ODDS_MATCH_KEYS   Comma-separated match keys (default: 275944)
-  ODDS_MATCH_URL    Optional match URL for Referer/warmup
-  ODDS_GROUPS       Comma-separated oddGroupIds (default: 2,3,4)
-  ODDS_GEO          Geo code for geoCode & bookmakerGeoCode (default: UG)
-  ODDS_BOOKMAKERS   Optional comma-separated filter (e.g. "Stake.com,22BET,bet365")
-  ODDS_PROXY        Optional proxy URL (default: none)
-  ODDS_TIMEOUT_S    HTTP timeout in seconds (default: 25)
+probe_basketball.py - Fetch Oddspedia basketball match odds for UG,
+automatically solving Cloudflare via StealthySession when needed,
+and inspecting/extracting bookmakers across whatever JSON shape Oddspedia returns.
 """
 import json
 import os
 import re
 import sys
-import time
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlencode
 
 BASE = "https://oddspedia.com"
-OUT = Path(os.environ.get("ODDS_OUT", "out/ug_basketball"))
-MATCH_KEYS = [k.strip() for k in os.environ.get("ODDS_MATCH_KEYS", "275944").split(",") if k.strip()]
-MATCH_URL = (os.environ.get("ODDS_MATCH_URL") or "").strip() or f"{BASE}/basketball/match-{MATCH_KEYS[0]}"
-GROUPS = [g.strip() for g in os.environ.get("ODDS_GROUPS", "2,3,4").split(",") if g.strip()]
-GEO = (os.environ.get("ODDS_GEO") or "UG").strip() or "UG"
+OUT = Path(os.environ.get("PROBEBB_OUT", os.environ.get("ODDS_OUT", "out/probe_bb")))
+MATCH_KEYS = [
+    k.strip()
+    for k in os.environ.get("PROBEBB_MATCH_KEY", os.environ.get("ODDS_MATCH_KEYS", "275944")).split(",")
+    if k.strip()
+]
+MATCH_URL = (
+    (os.environ.get("ODDS_MATCH_URL") or "").strip()
+    or f"{BASE}/basketball/miami-heat-washington-wizards-{MATCH_KEYS[0]}"
+)
+GROUPS = [
+    g.strip()
+    for g in os.environ.get("PROBEBB_GROUPS", os.environ.get("ODDS_GROUPS", "2,3,4")).split(",")
+    if g.strip()
+]
+GEO = (os.environ.get("PROBEBB_GEO") or os.environ.get("ODDS_GEO") or "UG").strip() or "UG"
 BOOKIE_FILTER = [b.strip().lower() for b in os.environ.get("ODDS_BOOKMAKERS", "").split(",") if b.strip()]
-PROXY = (os.environ.get("ODDS_PROXY") or "").strip() or None
+PROXY = (os.environ.get("PROBEBB_PROXY") or os.environ.get("ODDS_PROXY") or "").strip() or None
 HTTP_TIMEOUT_S = int(os.environ.get("ODDS_TIMEOUT_S", "25"))
 
 
@@ -115,10 +115,6 @@ def unwrap_browser_body(resp):
 
 
 def fetch_batch_solving_cf(url_items, referer=None):
-    """
-    url_items: list of (key_id, url)
-    Returns dict mapping key_id -> (status, body, via)
-    """
     results = {}
     blocked = []
 
@@ -172,72 +168,56 @@ def fetch_batch_solving_cf(url_items, referer=None):
     return results
 
 
+def walk_for_odds(node, by_bookmaker, bookie_filter=None, context_path=""):
+    """Recursively find any dicts that carry bookmaker info or odds fields."""
+    if isinstance(node, list):
+        for idx, item in enumerate(node):
+            walk_for_odds(item, by_bookmaker, bookie_filter, f"{context_path}[{idx}]")
+    elif isinstance(node, dict):
+        bookie = node.get("bookie_name") or node.get("bookmaker_name") or node.get("bookieSlug") or node.get("bookie_slug")
+        has_odd_fields = any(k in node for k in ("o1", "o2", "odds", "odd", "price", "handicap", "h"))
+        if bookie and has_odd_fields:
+            bname = str(bookie)
+            if not bookie_filter or any(f in bname.lower() for f in bookie_filter):
+                entry = {
+                    "path": context_path,
+                    "bid": node.get("bid") or node.get("bookie_id"),
+                    "o1": node.get("o1"),
+                    "o2": node.get("o2"),
+                    "handicap": node.get("handicap") if "handicap" in node else node.get("h"),
+                    "odds": node.get("odds") if "odds" in node else node.get("odd"),
+                }
+                by_bookmaker.setdefault(bname, []).append(entry)
+
+        for k, v in node.items():
+            if k in ("bookie_name", "bookmaker_name", "bookie_slug", "o1", "o2"):
+                continue
+            walk_for_odds(v, by_bookmaker, bookie_filter, f"{context_path}.{k}" if context_path else str(k))
+
+
 def parse_bookmaker_odds(raw_text, bookie_filter=None):
     text = to_text(raw_text).strip()
     if not text:
-        return {"valid_json": False, "markets": [], "by_bookmaker": {}}
+        return {"valid_json": False, "top_keys": [], "by_bookmaker": {}}
 
     try:
         payload = json.loads(text)
     except Exception:
-        return {"valid_json": False, "markets": [], "by_bookmaker": {}}
+        return {"valid_json": False, "top_keys": [], "by_bookmaker": {}}
 
-    root = payload.get("data") if isinstance(payload, dict) else payload
-    prematch = root.get("prematch") if isinstance(root, dict) else None
-    if not isinstance(prematch, list):
-        return {"valid_json": True, "markets": [], "by_bookmaker": {}}
+    top_keys = sorted(payload.keys()) if isinstance(payload, dict) else []
+    data_keys = []
+    if isinstance(payload, dict) and isinstance(payload.get("data"), dict):
+        data_keys = sorted(payload["data"].keys())
 
-    markets_meta = []
     by_bookmaker = {}
-
-    for mkt in prematch:
-        if not isinstance(mkt, dict):
-            continue
-        market_id = mkt.get("id")
-        market_name = mkt.get("name") or str(market_id)
-        odds_names = mkt.get("oddsnames") or []
-        periods = mkt.get("periods") or []
-        period_labels = []
-
-        for period in periods:
-            if not isinstance(period, dict):
-                continue
-            ot_id = period.get("ot_id")
-            period_name = period.get("name") or str(ot_id)
-            period_labels.append(f"{period_name} (ot_id={ot_id})")
-
-            for row in (period.get("odds") or []):
-                if not isinstance(row, dict):
-                    continue
-                bookie = row.get("bookie_name") or row.get("bookie_slug") or str(row.get("bid"))
-                if bookie_filter and not any(f in bookie.lower() for f in bookie_filter):
-                    continue
-
-                item = {
-                    "market_id": market_id,
-                    "market": market_name,
-                    "odds_names": odds_names,
-                    "period": period_name,
-                    "ot_id": ot_id,
-                    "bid": row.get("bid"),
-                    "bookie_slug": row.get("bookie_slug"),
-                    "o1": row.get("o1"),
-                    "o2": row.get("o2"),
-                    "handicap": row.get("handicap") if "handicap" in row else row.get("h"),
-                    "offer_id": row.get("offer_id"),
-                }
-                by_bookmaker.setdefault(bookie, []).append(item)
-
-        markets_meta.append({
-            "id": market_id,
-            "name": market_name,
-            "periods": period_labels,
-        })
-
+    walk_for_odds(payload, by_bookmaker, bookie_filter=bookie_filter)
     sorted_books = {k: by_bookmaker[k] for k in sorted(by_bookmaker.keys())}
+
     return {
         "valid_json": True,
-        "markets": markets_meta,
+        "top_keys": top_keys,
+        "data_keys": data_keys,
         "by_bookmaker": sorted_books,
     }
 
@@ -262,6 +242,7 @@ def save_json(path, data):
 
 
 def main():
+    OUT.mkdir(parents=True, exist_ok=True)
     raw_dir = OUT / "raw"
     parsed_dir = OUT / "parsed"
     raw_dir.mkdir(parents=True, exist_ok=True)
@@ -286,12 +267,17 @@ def main():
         "bookmaker_filter": BOOKIE_FILTER,
         "results": [],
     }
+    md_lines = [
+        "# Basketball Odds Probe Report",
+        "",
+        f"Fetched: {summary['fetched_at']} | Geo: {GEO} | Matches: {MATCH_KEYS} | Groups: {GROUPS}",
+        "",
+    ]
 
     for req_id, match_key, grp, url in requests_plan:
         status, body, via = fetched.get(req_id, (None, "", "missing"))
-        raw_path = raw_dir / f"{req_id}.json"
         if body:
-            raw_path.write_text(body, encoding="utf-8")
+            (raw_dir / f"{req_id}.json").write_text(body, encoding="utf-8")
 
         parsed = parse_bookmaker_odds(body, bookie_filter=BOOKIE_FILTER)
         bookie_names = list(parsed["by_bookmaker"].keys())
@@ -308,26 +294,34 @@ def main():
             "status": status,
             "bytes": len(body),
             "valid_json": parsed["valid_json"],
+            "top_keys": parsed["top_keys"],
+            "data_keys": parsed["data_keys"],
             "bookmaker_count": len(bookie_names),
             "bookmakers": bookie_names,
-            "markets": parsed["markets"],
+            "by_bookmaker": parsed["by_bookmaker"],
         }
         summary["results"].append(entry)
 
-        print(
+        line = (
             f"[{req_id}] via={via} status={status} bytes={len(body)} "
-            f"json={parsed['valid_json']} bookmakers={len(bookie_names)}"
+            f"json={parsed['valid_json']} bookmakers={len(bookie_names)} "
+            f"data_keys={parsed['data_keys']}"
         )
+        print(line)
+        md_lines.append(f"- {line}")
+        if bookie_names:
+            md_lines.append(f"  - Bookmakers: {bookie_names}")
         for bname in bookie_names:
             rows = parsed["by_bookmaker"][bname]
             sample = ", ".join(
-                f"{r['market']} ({r['period']}): o1={r['o1']}, o2={r['o2']}"
+                f"o1={r['o1']}, o2={r['o2']}"
                 + (f", h={r['handicap']}" if r["handicap"] is not None else "")
                 for r in rows[:3]
             )
             print(f"   - {bname}: {sample}")
 
     save_json(OUT / "summary.json", summary)
+    (OUT / "report.md").write_text("\n".join(md_lines) + "\n", encoding="utf-8")
     return 0
 
 
