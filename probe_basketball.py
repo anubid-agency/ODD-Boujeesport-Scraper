@@ -5,10 +5,11 @@ probe_basketball.py - READ-ONLY probe: where can we get basketball (NBA) odds pe
 Parts (the report is rewritten after every step, so a timeout never loses what was learned):
   A. Oddspedia  /basketball/odds  -> click Basketball if needed, scroll in small steps,
                 record EVERY api call (full URL + query params) and which scroll step triggered it.
-  B. Oddspedia  one NBA match page -> scroll, list tabs/buttons, click odds-like tabs,
+  B. Oddspedia  one NBA match page -> save HTML & check embedded bookmaker/odds text, scroll,
+                list tabs/buttons, click odds-like tabs + "COMPARE ODDS" (Moneyline & main Total line),
                 record calls and bookmaker names seen after each action.
-  C. Replay     the biggest odds-like calls with plain fast HTTP (browser cookies), plus UG/KE/NG
-                variants if the call has a country/region/geo parameter.
+  C. Replay     odds/list calls with plain fast HTTP (browser cookies), forcing geoCode=UG &
+                bookmakerGeoCode=UG (plus UG/KE/NG on any geo/country/region/lang params).
   D. Feeds      plain HTTP guesses at bookmaker feeds (1xBet family, Betika, SportyBet).
                 These URLs are GUESSES from memory: 200+JSON means alive from this IP;
                 anything else means "blocked or wrong guess", not "does not exist".
@@ -17,7 +18,7 @@ Optional proxy: set PROBEBB_PROXY (e.g. http://user:pass@host:port). Credentials
 With a proxy the browser also skips images/fonts to save data (PROBEBB_LEAN=1, default when proxy set).
 
 No D1, no secrets used. Affiliate/outbound URLs are masked in the report.
-Output (out/probe_bb/): report.md (paste this), report.json, screenshots *.png, feeds/*.txt
+Output (out/probe_bb/): report.md (paste this), report.json, screenshots *.png, feeds/*.txt, match_page.html
 Environment: PROBEBB_OUT, PROBEBB_DEADLINE_MIN (default 20), PROBEBB_PROXY, PROBEBB_LEAN
 """
 import json
@@ -39,23 +40,44 @@ BASE = "https://oddspedia.com"
 BROWSER_TIMEOUT_MS = 120_000
 HTTP_TIMEOUT_S = 30
 MAX_BODY = 1_500_000
-MAX_REPORT = 15000
+MAX_REPORT = 16000
 SCROLL_STEPS = 10
 SCROLL_PX = 1400
 
-BOOKS = ["1xBet", "22Bet", "Melbet", "Betway", "Betika", "SportyBet", "SportPesa", "BetPawa", "Mozzart",
-         "Odibets", "MSport", "Bet9ja", "BetKing", "Stake", "bet365", "888sport", "Pinnacle", "Betano",
-         "Unibet", "Betsson", "Marathonbet", "Parimatch", "Bwin", "William Hill", "Ladbrokes", "Betfair",
-         "Dafabet", "Bodog", "BetMGM", "DraftKings", "FanDuel", "Caesars"]
-OURS = {"1xBet", "22Bet", "Melbet", "Betway", "Betika", "SportyBet", "SportPesa", "BetPawa", "Mozzart",
-        "Odibets", "MSport", "Bet9ja", "BetKing"}
+BOOKS = [
+    "1xBet", "22Bet", "Melbet", "Betway", "Betika", "SportyBet", "SportPesa", "BetPawa",
+    "Mozzart", "Odibets", "MSport", "Bet9ja", "BetKing", "Stake", "bet365", "888sport",
+    "Pinnacle", "Betano", "Unibet", "Betsson", "Marathonbet", "Parimatch", "Bwin",
+    "William Hill", "Ladbrokes", "Betfair", "Dafabet", "Bodog", "BetMGM", "DraftKings",
+    "FanDuel", "Caesars", "MyStake", "Powbet"
+]
+OURS = {
+    "1xBet", "22Bet", "Melbet", "Betway", "Betika", "SportyBet", "SportPesa",
+    "BetPawa", "Mozzart", "Odibets", "MSport", "Bet9ja", "BetKing"
+}
 MATCH_RE = re.compile(r"^/basketball/[a-z0-9-]+-\d{4,}/?$")
-TAB_WORDS = re.compile(r"odds|offer|bookmaker|money|winner|moneyline|handicap|spread|total|over|compare", re.I)
+TAB_WORDS = re.compile(
+    r"odds|offer|bookmaker|money|winner|moneyline|handicap|spread|total|over|compare|ft inc|1st half|2nd half",
+    re.I
+)
 CONSENT = ["I Accept", "Accept all", "Accept", "I agree", "Agree", "Got it", "OK"]
 GEO_KEYS = re.compile(r"geo|country|region|location|lang|locale", re.I)
 
-REPORT = {"started": None, "proxy": "on" if PROXY else "off", "lean": LEAN, "steps": [], "calls": [],
-          "pages": [], "scroll": [], "match": {}, "replay": [], "feeds": [], "errors": [], "bytes_all": 0}
+REPORT = {
+    "started": None,
+    "proxy": "on" if PROXY else "off",
+    "lean": LEAN,
+    "steps": [],
+    "calls": [],
+    "pages": [],
+    "scroll": [],
+    "match": {},
+    "compare_clicks": [],
+    "replay": [],
+    "feeds": [],
+    "errors": [],
+    "bytes_all": 0,
+}
 
 
 # ---------------------------------------------------------------- small helpers
@@ -95,7 +117,14 @@ def books_in_text(text):
 
 def classify_body(text):
     t = to_text(text).strip()
-    out = {"bytes": len(t), "json": False, "keys": None, "item_keys": None, "head": collapse(mask_urls(t), 110)}
+    out = {
+        "bytes": len(t),
+        "json": False,
+        "keys": None,
+        "item_keys": None,
+        "books": books_in_text(t),
+        "head": collapse(mask_urls(t), 120),
+    }
     try:
         data = json.loads(t)
     except Exception:
@@ -129,6 +158,22 @@ def pick_links(hrefs):
     return paths
 
 
+def set_or_add_param(url, key, value):
+    sp = urlsplit(url)
+    q = parse_qsl(sp.query, keep_blank_values=True)
+    replaced = False
+    new_q = []
+    for k, v in q:
+        if k.lower() == key.lower():
+            new_q.append((k, value))
+            replaced = True
+        else:
+            new_q.append((k, v))
+    if not replaced:
+        new_q.append((key, value))
+    return urlunsplit((sp.scheme, sp.netloc, sp.path, urlencode(new_q), sp.fragment))
+
+
 def with_param(url, key, value):
     sp = urlsplit(url)
     q = [(k, (value if k == key else v)) for k, v in parse_qsl(sp.query, keep_blank_values=True)]
@@ -139,22 +184,62 @@ def geo_params(url):
     return [k for k, _ in parse_qsl(urlsplit(url).query, keep_blank_values=True) if GEO_KEYS.search(k)]
 
 
+def ug_url(url):
+    out = url
+    for key in ("geoCode", "bookmakerGeoCode"):
+        out = set_or_add_param(out, key, "UG")
+    for key in geo_params(out):
+        if key.lower() not in ("geocode", "bookmakergeocode", "lang", "locale"):
+            out = with_param(out, key, "UG")
+    return out
+
+
 # ---------------------------------------------------------------- report
 def render_md():
     R = REPORT
-    L = ["# Basketball probe (Oddspedia + bookmaker feeds)", "",
-         f"Started {R['started']} UTC; proxy {R['proxy']}; lean mode {R['lean']}; {int(max(left(), 0))} s of budget left; "
-         f"approx data downloaded by the browser: {round(R['bytes_all'] / 1e6, 2)} MB", ""]
+    L = [
+        "# Basketball probe (Oddspedia + bookmaker feeds)",
+        "",
+        f"Started {R['started']} UTC; proxy {R['proxy']}; lean mode {R['lean']}; "
+        f"{int(max(left(), 0))} s of budget left; "
+        f"approx data downloaded by the browser: {round(R['bytes_all'] / 1e6, 2)} MB",
+        "",
+    ]
     L.append("## 1. Facts")
     for p in R["pages"]:
-        L.append(f"- {p.get('label')}: url {p.get('url')} -> final {p.get('final_url')}, status {p.get('status')}, "
-                 f"{p.get('seconds')} s, title {p.get('title')!r}, cloudflare text left: {p.get('cf')}, "
-                 f"NBA text: {p.get('nba')}, match links: {p.get('links')}, basketball clicked: {p.get('clicked')}")
+        L.append(
+            f"- {p.get('label')}: url {p.get('url')} -> final {p.get('final_url')}, status {p.get('status')}, "
+            f"{p.get('seconds')} s, title {p.get('title')!r}, cloudflare text left: {p.get('cf')}, "
+            f"NBA text: {p.get('nba')}, match links: {p.get('links')}, basketball clicked: {p.get('clicked')}"
+        )
     m = R["match"]
     if m:
-        L.append(f"- NBA match {m.get('url')}: bookmakers seen {m.get('books')} ; ours seen {sorted(set(m.get('books') or []) & OURS) or 'none'}")
+        L.append(
+            f"- NBA match {m.get('url')}: bookmakers seen {m.get('books')} ; "
+            f"ours seen {sorted(set(m.get('books') or []) & OURS) or 'none'}"
+        )
+        if "html_check" in m:
+            hc = m["html_check"]
+            L.append(
+                f"  - match HTML saved: {hc.get('bytes')} B, books in raw HTML: {hc.get('books')}, "
+                f"odds/line tokens in HTML: {hc.get('odds_hits')}"
+            )
         L.append(f"  - tabs/buttons found: {m.get('tabs_found')}")
         L.append(f"  - clicked: {m.get('clicked')}")
+    if R["compare_clicks"]:
+        L.append("")
+        L.append("## 1b. COMPARE ODDS clicks")
+        for cc in R["compare_clicks"]:
+            L.append(
+                f"- [{cc.get('target')}] ok={cc.get('ok')} -> {len(cc.get('calls') or [])} calls, "
+                f"books visible: {cc.get('books')}"
+            )
+            for u in cc.get("calls") or []:
+                L.append(
+                    f"    * {u.get('status')} {u.get('bytes')} B json={u.get('json')} "
+                    f"books={u.get('books')} :: {u.get('url')[:320]}"
+                )
+                L.append(f"      head: {u.get('head')}")
     L.append("")
     L.append("## 2. Calls recorded (grouped by path; full URL of the biggest one)")
     L.append("| path | page | status | n | max bytes | json | top keys | item keys | triggered by |")
@@ -168,10 +253,13 @@ def render_md():
         a["by"].add(c.get("during", ""))
         if c["bytes"] >= a["best"]["bytes"]:
             a["best"] = c
-    for (name, page), a in list(agg.items())[:60]:
+    for (name, page), a in list(agg.items())[:65]:
         b = a["best"]
-        L.append(f"| `{name}` | {page} | {','.join(str(s) for s in sorted(a['st']))} | {a['n']} | {b['bytes']} | {b['json']} | "
-                 f"{b.get('keys')} | {b.get('item_keys')} | {', '.join(sorted(x for x in a['by'] if x))[:60]} |")
+        L.append(
+            f"| `{name}` | {page} | {','.join(str(s) for s in sorted(a['st']))} | {a['n']} | "
+            f"{b['bytes']} | {b['json']} | {b.get('keys')} | {b.get('item_keys')} | "
+            f"{', '.join(sorted(x for x in a['by'] if x))[:60]} |"
+        )
     L.append("")
     L.append("### Full URLs of the biggest JSON calls")
     big = sorted([c for c in R["calls"] if c["json"] and c["status"] == 200], key=lambda c: -c["bytes"])
@@ -181,15 +269,15 @@ def render_md():
             continue
         seen.add(call_name(c["url"]))
         L.append(f"- ({c['page']}, {c['bytes']} B) {c['url'][:400]}")
-        L.append(f"    head: {c['head']}")
-        if len(seen) >= 12:
+        L.append(f"    books={c.get('books')} | head: {c['head']}")
+        if len(seen) >= 15:
             break
     L.append("")
     L.append("## 3. Scroll log (what each step loaded)")
     for s in R["scroll"][-45:]:
         L.append(f"- {s}")
     L.append("")
-    L.append("## 4. Replay with plain fast HTTP")
+    L.append("## 4. Replay with plain fast HTTP (including UG)")
     for r in R["replay"] or ["not run"]:
         L.append(f"- {r}")
     L.append("")
@@ -211,7 +299,10 @@ def write_report():
         OUT.mkdir(parents=True, exist_ok=True)
         md = render_md()
         (OUT / "report.md").write_text(md, encoding="utf-8")
-        (OUT / "report.json").write_text(json.dumps(REPORT, ensure_ascii=False, default=str, indent=1)[:2_000_000], encoding="utf-8")
+        (OUT / "report.json").write_text(
+            json.dumps(REPORT, ensure_ascii=False, default=str, indent=1)[:2_000_000],
+            encoding="utf-8",
+        )
         return md
     except Exception as exc:
         print("report write failed", exc, flush=True)
@@ -254,7 +345,12 @@ class Recorder:
                 except Exception:
                     body = ""
                 info = classify_body(body)
-                info.update({"url": resp.url, "status": resp.status, "page": self.label, "during": self.during})
+                info.update({
+                    "url": resp.url,
+                    "status": resp.status,
+                    "page": self.label,
+                    "during": self.during,
+                })
                 self.items.append(info)
                 REPORT["calls"].append(info)
                 if body:
@@ -276,7 +372,6 @@ def accept_cookies(page):
 
 
 def wait_cloudflare(page, max_s=150):
-    """Wait until the Cloudflare interstitial text is gone. Returns seconds waited and whether it cleared."""
     t0 = time.time()
     while time.time() - t0 < max_s and left() > 60:
         try:
@@ -290,7 +385,6 @@ def wait_cloudflare(page, max_s=150):
 
 
 def scroll_steps(page, rec, label, steps=SCROLL_STEPS):
-    """Scroll in small steps; after each step log new calls and bookmakers seen. Stops after 3 quiet steps at page end."""
     quiet = 0
     last_h = 0
     all_books = set()
@@ -316,8 +410,10 @@ def scroll_steps(page, rec, label, steps=SCROLL_STEPS):
         books = books_in_text(text)
         all_books |= set(books)
         new = rec.items[before:]
-        REPORT["scroll"].append(f"{label} step {i}: height {h}, new calls {len(new)} "
-                                f"{[call_name(x['url']).split('/')[-1] for x in new][:5]}, bookmakers visible {books}")
+        REPORT["scroll"].append(
+            f"{label} step {i}: height {h}, new calls {len(new)} "
+            f"{[call_name(x['url']).split('/')[-1] for x in new][:5]}, bookmakers visible {books}"
+        )
         quiet = quiet + 1 if (not new and h == last_h) else 0
         last_h = h
         if quiet >= 3:
@@ -328,7 +424,7 @@ def scroll_steps(page, rec, label, steps=SCROLL_STEPS):
 
 def fetch_page(session, url, label, action, holder):
     rec = Recorder(label)
-    holder["rec"] = rec  # must exist BEFORE the browser runs page_action
+    holder["rec"] = rec
 
     def setup(page):
         rec.attach(page)
@@ -346,6 +442,87 @@ def shot(page, name):
         page.screenshot(path=str(OUT / f"{name}.png"), full_page=False)
     except Exception:
         pass
+
+
+def inspect_match_html(page):
+    try:
+        html = page.content()
+    except Exception:
+        html = ""
+    if html:
+        save_text(OUT / "match_page.html", html)
+    raw_books = books_in_text(html)
+    odds_hits = len(re.findall(r"compare\s*odds|getMaxOdds|bookmaker|moneyline|total[\s_]*points", html, re.I))
+    return {"bytes": len(html), "books": raw_books, "odds_hits": odds_hits}
+
+
+def click_compare_odds(page, rec, target_label, index_mode="first"):
+    """
+    Click a COMPARE ODDS control on the match page and record all calls fired.
+    index_mode: "first" (Moneyline) or "main_total" (near '226.5' / 'MAIN LINE' / second COMPARE ODDS).
+    """
+    rec.during = f"compare:{target_label}"
+    before = len(rec.items)
+    entry = {"target": target_label, "ok": False, "calls": [], "books": []}
+    try:
+        loc = page.locator("text=/compare\\s*odds/i")
+        cnt = loc.count()
+        if cnt == 0:
+            entry["err"] = "no COMPARE ODDS elements found"
+            return entry
+        chosen = loc.first
+        if index_mode == "main_total":
+            # Prefer a COMPARE ODDS near "226.5" or "MAIN LINE", else index 1 if available
+            picked_idx = None
+            try:
+                picked_idx = page.evaluate("""() => {
+                    const els = Array.from(document.querySelectorAll('button,a,div,span'));
+                    const cmp = els.filter(e => /compare\\s*odds/i.test((e.innerText || '').trim()) && e.offsetParent !== null);
+                    for (let i = 0; i < cmp.length; i++) {
+                        let p = cmp[i].parentElement;
+                        for (let d = 0; d < 6 && p; d++, p = p.parentElement) {
+                            const txt = p.innerText || '';
+                            if (/226\\.5|MAIN LINE/i.test(txt)) return i;
+                        }
+                    }
+                    return cmp.length > 1 ? 1 : 0;
+                }""")
+            except Exception:
+                picked_idx = 1 if cnt > 1 else 0
+            chosen = loc.nth(int(picked_idx or 0))
+        chosen.scroll_into_view_if_needed(timeout=3000)
+        page.wait_for_timeout(400)
+        chosen.click(timeout=4000)
+        page.wait_for_timeout(3000)
+        try:
+            page.wait_for_load_state("networkidle", timeout=5000)
+        except Exception:
+            pass
+        entry["ok"] = True
+        new_calls = rec.items[before:]
+        entry["calls"] = [
+            {
+                "url": c["url"],
+                "status": c["status"],
+                "bytes": c["bytes"],
+                "json": c["json"],
+                "books": c.get("books"),
+                "head": c["head"],
+            }
+            for c in new_calls
+        ]
+        try:
+            entry["books"] = books_in_text(page.inner_text("body"))
+        except Exception:
+            pass
+        shot(page, "B_compare_" + re.sub(r"[^A-Za-z0-9]+", "_", target_label)[:20])
+    except Exception as exc:
+        entry["err"] = f"{type(exc).__name__}: {exc}"
+    finally:
+        rec.during = ""
+        REPORT["compare_clicks"].append(entry)
+        write_report()
+    return entry
 
 
 def part_a(session, state):
@@ -417,12 +594,19 @@ def part_b(session, state, path):
             accept_cookies(page)
             wait_cloudflare(page)
             page.wait_for_timeout(2500)
+            m["html_check"] = inspect_match_html(page)
             shot(page, "B_match_default")
             books = set(scroll_steps(page, rec, "B"))
+            # Click COMPARE ODDS under Moneyline and under main Total Points (226.5)
+            c1 = click_compare_odds(page, rec, "moneyline_1st", index_mode="first")
+            books |= set(c1.get("books") or [])
+            c2 = click_compare_odds(page, rec, "total_main_226_5", index_mode="main_total")
+            books |= set(c2.get("books") or [])
             try:
                 tabs = page.evaluate(
                     "Array.from(document.querySelectorAll('button,[role=tab],a')).map(e => (e.innerText||'').trim())"
-                    ".filter(t => t && t.length < 28)")
+                    ".filter(t => t && t.length < 28)"
+                )
             except Exception:
                 tabs = []
             uniq = list(OrderedDict.fromkeys(tabs))
@@ -444,7 +628,9 @@ def part_b(session, state, path):
                     b = books_in_text(text)
                     books |= set(b)
                     new = rec.items[before:]
-                    m["clicked"].append(f"{t}: new calls {[call_name(x['url']).split('/')[-1] for x in new][:5]}, bookmakers {b}")
+                    m["clicked"].append(
+                        f"{t}: new calls {[call_name(x['url']).split('/')[-1] for x in new][:5]}, bookmakers {b}"
+                    )
                     shot(page, "B_tab_" + re.sub(r"[^A-Za-z0-9]+", "_", t)[:20])
                 except Exception as exc:
                     m["clicked"].append(f"{t}: failed {type(exc).__name__}")
@@ -488,27 +674,56 @@ def part_c(state):
         REPORT["replay"].append("no cookies captured, skipped")
         return
     cookies = {c["name"]: c["value"] for c in state["cookies"]}
-    cands = sorted([c for c in REPORT["calls"] if c["status"] == 200 and c["bytes"] > 300], key=lambda c: -c["bytes"])
-    odds_like = [c for c in cands if re.search(r"odds|match|event|bookmaker|league", call_name(c["url"]), re.I)]
+    cands = sorted(
+        [c for c in REPORT["calls"] if c["status"] == 200 and c["bytes"] > 200],
+        key=lambda c: -c["bytes"],
+    )
+    odds_like = [
+        c for c in cands
+        if re.search(r"odds|match|event|bookmaker|league|maxodds|compare", call_name(c["url"]) + " " + c["url"], re.I)
+    ]
     picked, seen = [], set()
     for c in odds_like + cands:
         n = call_name(c["url"])
         if n not in seen:
             seen.add(n)
             picked.append(c)
-        if len(picked) == 5:
+        if len(picked) == 6:
             break
+
     for c in picked:
         if left() < 40:
             break
+        # 1) Direct replay
         try:
             t0 = time.time()
             r = http_get(c["url"], cookies, state.get("ua"), BASE + "/")
             info = classify_body(to_text(getattr(r, "body", b"")))
-            REPORT["replay"].append(f"{call_name(c['url'])}: status {getattr(r, 'status', None)}, {info['bytes']} B "
-                                    f"(browser saw {c['bytes']}), json={info['json']}, {round(time.time() - t0, 1)} s")
+            REPORT["replay"].append(
+                f"{call_name(c['url'])} [as-is]: status {getattr(r, 'status', None)}, {info['bytes']} B "
+                f"(browser saw {c['bytes']}), json={info['json']}, books={info['books']}, {round(time.time() - t0, 1)} s"
+            )
         except Exception as exc:
-            REPORT["replay"].append(f"{call_name(c['url'])}: {type(exc).__name__}: {exc}")
+            REPORT["replay"].append(f"{call_name(c['url'])} [as-is]: {type(exc).__name__}: {exc}")
+
+        # 2) Replay forcing geoCode=UG & bookmakerGeoCode=UG
+        forced = ug_url(c["url"])
+        if forced != c["url"] and left() > 40:
+            try:
+                t0 = time.time()
+                r = http_get(forced, cookies, state.get("ua"), BASE + "/")
+                info = classify_body(to_text(getattr(r, "body", b"")))
+                REPORT["replay"].append(
+                    f"{call_name(c['url'])} [UG forced]: status {getattr(r, 'status', None)}, {info['bytes']} B, "
+                    f"json={info['json']}, books={info['books']}, {round(time.time() - t0, 1)} s"
+                )
+                if info["json"] and info["bytes"] > 100:
+                    safe = re.sub(r"[^A-Za-z0-9]+", "_", call_name(c["url"]))[-35:]
+                    save_text(OUT / "feeds" / f"replay_UG_{safe}.txt", to_text(getattr(r, "body", b"")))
+            except Exception as exc:
+                REPORT["replay"].append(f"{call_name(c['url'])} [UG forced]: {type(exc).__name__}: {exc}")
+
+    # 3) Explicit UG / KE / NG sweep on detected geo params of top 2 candidates
     for c in picked[:2]:
         for key in geo_params(c["url"]):
             for val in ("UG", "KE", "NG"):
@@ -517,8 +732,10 @@ def part_c(state):
                 try:
                     r = http_get(with_param(c["url"], key, val), cookies, state.get("ua"), BASE + "/")
                     info = classify_body(to_text(getattr(r, "body", b"")))
-                    REPORT["replay"].append(f"{call_name(c['url'])} with {key}={val}: status {getattr(r, 'status', None)}, "
-                                            f"{info['bytes']} B, json={info['json']}, head {info['head'][:60]}")
+                    REPORT["replay"].append(
+                        f"{call_name(c['url'])} with {key}={val}: status {getattr(r, 'status', None)}, "
+                        f"{info['bytes']} B, json={info['json']}, books={info['books']}, head {info['head'][:60]}"
+                    )
                 except Exception as exc:
                     REPORT["replay"].append(f"{call_name(c['url'])} {key}={val}: {type(exc).__name__}")
     write_report()
@@ -542,8 +759,10 @@ def part_d():
             r = http_get(url, timeout=20)
             body = to_text(getattr(r, "body", b""))
             info = classify_body(body)
-            REPORT["feeds"].append(f"{label}: status {getattr(r, 'status', None)}, {info['bytes']} B, json={info['json']}, "
-                                   f"keys={info['keys']}, head {info['head'][:70]}, {round(time.time() - t0, 1)} s")
+            REPORT["feeds"].append(
+                f"{label}: status {getattr(r, 'status', None)}, {info['bytes']} B, json={info['json']}, "
+                f"keys={info['keys']}, head {info['head'][:70]}, {round(time.time() - t0, 1)} s"
+            )
             if info["json"]:
                 save_text(OUT / "feeds" / ("feed_" + re.sub(r"[^A-Za-z0-9]+", "_", label)[:30] + ".txt"), body)
         except Exception as exc:
@@ -562,7 +781,6 @@ def make_session():
         try:
             return StealthySession(**kw)
         except TypeError:
-            # drop optional arguments one by one if this Scrapling version lacks them
             for opt in ("disable_resources", "proxy", "solve_cloudflare"):
                 if opt in kw:
                     kw.pop(opt)
@@ -584,7 +802,6 @@ def main():
         write_report()
         print(render_md())
         return 0
-    # Part D first: it is quick and needs no browser, so it is never lost to a browser timeout.
     try:
         part_d()
         step(f"part D done: {len(REPORT['feeds'])} feed tests")
