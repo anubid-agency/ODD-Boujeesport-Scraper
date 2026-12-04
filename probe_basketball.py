@@ -326,8 +326,9 @@ def scroll_steps(page, rec, label, steps=SCROLL_STEPS):
     return sorted(all_books)
 
 
-def fetch_page(session, url, label, action):
+def fetch_page(session, url, label, action, holder):
     rec = Recorder(label)
+    holder["rec"] = rec  # must exist BEFORE the browser runs page_action
 
     def setup(page):
         rec.attach(page)
@@ -397,8 +398,7 @@ def part_a(session, state):
         return page
 
     t0 = time.time()
-    page, rec = fetch_page(session, url, "A", action)
-    holder["rec"] = rec
+    page, rec = fetch_page(session, url, "A", action, holder)
     d["status"] = getattr(page, "status", None)
     d["seconds"] = round(time.time() - t0, 1)
     step(f"part A: status {d['status']}, {d['seconds']} s, final {d.get('final_url')}, calls {len(rec.items)}, links {d.get('links')}")
@@ -456,8 +456,7 @@ def part_b(session, state, path):
         return page
 
     t0 = time.time()
-    page, rec = fetch_page(session, url, "B", action)
-    holder["rec"] = rec
+    page, rec = fetch_page(session, url, "B", action, holder)
     m["status"] = getattr(page, "status", None)
     step(f"part B: status {m['status']}, {round(time.time() - t0, 1)} s, bookmakers {m.get('books')}, calls {len(rec.items)}")
 
