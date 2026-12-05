@@ -1,0 +1,96 @@
+# Save in the repo as: .github/workflows/probe_oddspedia.yml
+name: Scrape Oddspedia to D1
+
+on:
+  # Manual run from the Actions tab. First time: leave dry_run ticked (writes nothing).
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Dry run (scrape and print only, do not write to D1)"
+        type: boolean
+        default: true
+      sports:
+        description: "both, football or basketball"
+        type: string
+        default: "both"
+      days_ahead:
+        description: "Days ahead to look for matches"
+        type: string
+        default: "4"
+      fb_matches:
+        description: "Optional football match URLs, comma separated (skips the listing page)"
+        type: string
+        default: ""
+      bb_matches:
+        description: "Optional basketball match URLs, comma separated (skips the listing page)"
+        type: string
+        default: ""
+
+  # Scheduled runs are always live. Times are UTC (Kampala = UTC+3).
+  # Same hours as odds.yml, but 20 minutes later so the SureBetAfrica football matches
+  # already exist in D1 when this run tries to match against them.
+  schedule:
+    - cron: "20 5-21 * * *"
+
+permissions:
+  contents: read
+
+# Never let two Oddspedia runs overlap.
+concurrency:
+  group: oddspedia-scraper
+  cancel-in-progress: false
+
+jobs:
+  scrape:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      # Browser used to get past Cloudflare (StealthySession). Cached so most runs skip the download.
+      - name: Cache browser
+        id: browser-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: browser-${{ runner.os }}-${{ hashFiles('requirements.txt') }}
+
+      - name: Install browser
+        run: scrapling install
+
+      - name: Scrape Oddspedia
+        env:
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          D1_DATABASE_ID: ${{ secrets.D1_DATABASE_ID }}
+          CLOUDINARY_URL: ${{ secrets.CLOUDINARY_URL }}
+          ODDSPEDIA_PROXY: ${{ secrets.ODDSPEDIA_PROXY }}
+          DRY_RUN: ${{ inputs.dry_run == true && '1' || '' }}
+          SPORTS: ${{ inputs.sports || 'both' }}
+          DAYS_AHEAD: ${{ inputs.days_ahead || '4' }}
+          FB_MATCHES: ${{ inputs.fb_matches || '' }}
+          BB_MATCHES: ${{ inputs.bb_matches || '' }}
+          MAX_RUN_SECONDS: "1200"
+          PROBE_DEBUG_DIR: out/probe_oddspedia
+        run: python probe_oddspedia.py
+
+      # Always saved, even when the run fails: listing pages, sample match pages, raw odds, summary.json
+      - name: Upload debug files
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: oddspedia-debug-${{ github.run_id }}
+          path: out/probe_oddspedia/
+          if-no-files-found: ignore
+          retention-days: 7
